@@ -42,7 +42,26 @@ CREATE TABLE IF NOT EXISTS history (
 );
 CREATE INDEX IF NOT EXISTS ix_history_lookup ON history(serial, ch, ts);
 CREATE INDEX IF NOT EXISTS ix_history_ts ON history(ts);
+CREATE TABLE IF NOT EXISTS smt_outbox (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    event_id TEXT NOT NULL UNIQUE,
+    type TEXT NOT NULL,
+    payload TEXT NOT NULL,
+    bytes INTEGER NOT NULL,
+    created_at REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS smt_quarantine (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    event_id TEXT NOT NULL,
+    payload TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    created_at REAL NOT NULL
+);
 """
+
+# seq_counter dùng chung với measurements - khóa riêng cho sự kiện SMT (một
+# bộ đếm cho cả edge, không theo serial).
+_SMT_SEQ_KEY = "smt:events"
 
 
 class Store:
@@ -51,6 +70,10 @@ class Store:
         self._cx = sqlite3.connect(str(path), check_same_thread=False)
         self._cx.executescript(_SCHEMA)
         self._cx.commit()
+        # Đếm smt_outbox giữ trong RAM, quét bảng 1 lần lúc mở: COUNT/SUM cả
+        # bảng mỗi lần hỏi tốn ~0,5s ở 2 triệu dòng và chặn event loop.
+        self._smt_count, self._smt_bytes = self._cx.execute(
+            "SELECT COUNT(*), COALESCE(SUM(bytes), 0) FROM smt_outbox").fetchone()
 
     # ------------------------------------------------------------------
     # kv — api_key, config_rev đã áp dụng, boot_id, config cache...
@@ -126,6 +149,87 @@ class Store:
     def outbox_count(self) -> int:
         with self._lock:
             return self._cx.execute("SELECT COUNT(*) FROM outbox").fetchone()[0]
+
+    # ------------------------------------------------------------------
+    # smt_outbox — sự kiện SMT chờ gửi /smt/api/v1/events (smt_uplink.py).
+    # payload là JSON của MỘT event đã serialize sẵn (allow_nan=False), gửi
+    # đi nguyên văn - bytes dùng cho giới hạn 1 MB/batch và giới hạn outbox.
+    # ------------------------------------------------------------------
+    def smt_next_seq(self) -> int:
+        return self.next_seq(_SMT_SEQ_KEY)
+
+    def smt_outbox_push(self, event_id: str, type_: str, payload: str) -> None:
+        raw = payload.encode("utf-8")
+        with self._lock:
+            self._cx.execute(
+                "INSERT INTO smt_outbox(event_id, type, payload, bytes, created_at) "
+                "VALUES(?,?,?,?,?)",
+                (event_id, type_, payload, len(raw), time.time()),
+            )
+            self._cx.commit()
+            self._smt_count += 1
+            self._smt_bytes += len(raw)
+
+    def smt_outbox_batch(self, max_events: int, max_bytes: int) -> list:
+        """Các event cũ nhất, dừng trước event làm vượt max_bytes - nhưng luôn
+        lấy ít nhất 1 event (event quá lớn tự thành 1 batch, Odoo trả 413 thì
+        smt_uplink cách ly nó)."""
+        with self._lock:
+            rows = self._cx.execute(
+                "SELECT event_id, payload, bytes FROM smt_outbox ORDER BY id ASC LIMIT ?",
+                (max(1, max_events),),
+            ).fetchall()
+        out, total = [], 0
+        for event_id, payload, size in rows:
+            if out and total + size > max_bytes:
+                break
+            out.append({"event_id": event_id, "payload": payload, "bytes": size})
+            total += size
+        return out
+
+    def smt_outbox_delete(self, event_ids: Iterable[str]) -> None:
+        ids = list(event_ids)
+        if not ids:
+            return
+        with self._lock:
+            removed = [self._cx.execute(
+                "DELETE FROM smt_outbox WHERE event_id=? RETURNING bytes", (e,)).fetchone()
+                for e in ids]
+            self._cx.commit()
+            for row in removed:
+                if row:
+                    self._smt_count -= 1
+                    self._smt_bytes -= row[0]
+
+    def smt_outbox_stats(self) -> dict:
+        with self._lock:
+            # id tăng theo thời điểm ghi -> dòng id nhỏ nhất là dòng cũ nhất (tra PK).
+            row = self._cx.execute(
+                "SELECT created_at FROM smt_outbox ORDER BY id ASC LIMIT 1").fetchone()
+            count, size = self._smt_count, self._smt_bytes
+        return {"pending": count, "bytes": size,
+                "oldest_age_s": round(time.time() - row[0], 1) if row else 0.0}
+
+    def smt_quarantine_move(self, event_id: str, reason: str) -> bool:
+        """Chuyển 1 event khỏi outbox sang bảng cách ly trong CÙNG transaction.
+        False nếu event không còn trong outbox."""
+        with self._lock:
+            row = self._cx.execute(
+                "SELECT payload, bytes FROM smt_outbox WHERE event_id=?", (event_id,)).fetchone()
+            if not row:
+                return False
+            self._cx.execute(
+                "INSERT INTO smt_quarantine(event_id, payload, reason, created_at) "
+                "VALUES(?,?,?,?)", (event_id, row[0], reason, time.time()))
+            self._cx.execute("DELETE FROM smt_outbox WHERE event_id=?", (event_id,))
+            self._cx.commit()
+            self._smt_count -= 1
+            self._smt_bytes -= row[1]
+        return True
+
+    def smt_quarantine_count(self) -> int:
+        with self._lock:
+            return self._cx.execute("SELECT COUNT(*) FROM smt_quarantine").fetchone()[0]
 
     # ------------------------------------------------------------------
     # history — phục vụ /api/latest và /api/stats (Odoo -> edge, đồng bộ).

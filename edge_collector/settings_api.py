@@ -80,6 +80,19 @@ _FIELDS = [
     {"key": "EDGE_CODE", "label": "Edge code", "default": "",
      "hint": "Must match pcm.edge.code in Odoo - leave blank to auto-generate on first run",
      "group": "connection"},
+    {"key": "EDGE_UPLINK_PROFILE", "label": "Uplink profile", "default": "pcm",
+     "hint": "pcm | smt - pcm talks to pcm_base (/pcm/api/v1/*); smt sends SMT events "
+             "to coasia_smt_ingest (/smt/api/v1/*) and switches the pcm loops off",
+     "group": "connection"},
+    {"key": "EDGE_SMT_KEY", "label": "SMT uplink key", "default": "",
+     "hint": "Copied from the smt.edge form in Odoo - signs every SMT request (profile smt only)",
+     "group": "connection", "input_type": "password"},
+    {"key": "EDGE_SMT_ALLOW_HTTP", "label": "Allow plain http for SMT", "default": "false",
+     "hint": "true | false - development only. Production must use an https:// Odoo URL",
+     "group": "connection"},
+    {"key": "EDGE_SMT_OUTBOX_LIMIT_MB", "label": "SMT outbox limit (MB)", "default": "2048",
+     "hint": "When full, per-minute metrics/counters are dropped (and counted) before "
+             "business events", "group": "network"},
     {"key": "EDGE_NAME", "label": "Display name", "default": "",
      "hint": "Name Odoo assigns the pcm.edge record on first self-registration",
      "group": "connection"},
@@ -150,7 +163,7 @@ _FIELDS = [
 _LABELS = {f["key"]: f["label"] for f in _FIELDS}
 _INT_FIELDS = {"EDGE_LISTEN_PORT", "EDGE_HELLO_INTERVAL_S", "EDGE_HEARTBEAT_INTERVAL_S",
                "EDGE_CONFIG_POLL_INTERVAL_S", "EDGE_PRINT_POLL_INTERVAL_S",
-               "EDGE_CONFIG_DEBOUNCE_S"}
+               "EDGE_CONFIG_DEBOUNCE_S", "EDGE_SMT_OUTBOX_LIMIT_MB"}
 _FLOAT_FIELDS = {"EDGE_SUBMIT_INTERVAL_S"}
 
 _ICON_CHECK = ('<svg width="16" height="16" viewBox="0 0 20 20" fill="none" aria-hidden="true">'
@@ -489,10 +502,21 @@ def _validate(values: dict) -> Dict[str, List[str]]:
     # lỗi gì - xem python-reviewer 2026-09-24 (finding từ vòng merge patch).
     if url and not url.startswith(("mqtt://", "tcp://")):
         add("EDGE_MQTT_CONSUMER_URL", "Must start with mqtt:// or tcp:// (TLS not supported yet)")
-    for key in ("EDGE_MQTT_CONSUMER", "EDGE_MQTT_CONSUMER_FORWARD"):
+    for key in ("EDGE_MQTT_CONSUMER", "EDGE_MQTT_CONSUMER_FORWARD", "EDGE_SMT_ALLOW_HTTP"):
         v = (values.get(key) or "").strip().lower()
         if v and v not in ("true", "false", "1", "0", "yes", "no", "on", "off"):
             add(key, "Must be true or false")
+    profile = (values.get("EDGE_UPLINK_PROFILE") or "pcm").strip().lower()
+    if profile not in ("pcm", "smt"):
+        add("EDGE_UPLINK_PROFILE", "Must be pcm or smt")
+    elif profile == "smt":
+        if not (values.get("EDGE_SMT_KEY") or "").strip():
+            add("EDGE_SMT_KEY", "Required when the uplink profile is smt")
+        allow_http = (values.get("EDGE_SMT_ALLOW_HTTP") or "").strip().lower() in (
+            "1", "true", "yes", "on")
+        if not allow_http and not values.get("EDGE_MAIN_URL", "").startswith("https://"):
+            add("EDGE_MAIN_URL", "Profile smt requires https:// (or Allow plain http for SMT "
+                                 "on a development edge)")
     base_url = values.get("EDGE_BASE_URL", "")
     if base_url and not base_url.startswith(("http://", "https://")):
         add("EDGE_BASE_URL", "Must start with http:// or https:// (or be left blank)")
@@ -934,4 +958,6 @@ async def setup_post(request: Request):
     agent = getattr(request.app.state, "agent", None)
     if agent is not None:
         agent.odoo.refresh_base_url()
+        if getattr(agent, "smt", None) is not None:
+            agent.smt.client.refresh_base_url()
     return _render(values, saved=True, api_key_masked=_current_api_key_masked(request))

@@ -122,6 +122,12 @@ def create_app() -> FastAPI:
                 "cmd_acked": mqtt_stats["cmd_acked"],
                 "ts_dropped": mqtt_stats["ts_dropped"],
             },
+            # Chỉ số đếm - lỗi chi tiết (có thể chứa nội dung phản hồi Odoo)
+            # không đưa ra endpoint công khai này.
+            "smt": None if agent.smt is None else {
+                k: v for k, v in agent.smt.status().items()
+                if k in ("outbox_pending", "outbox_bytes", "outbox_oldest_age_s", "quarantine",
+                         "dropped_b", "last_ok_ts")},
         }
 
     return app

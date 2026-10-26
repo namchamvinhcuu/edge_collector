@@ -40,6 +40,7 @@ class _FakeAgent:
         self.manager = manager or SourceManager(on_value=lambda *a: None)
         self._pending: dict = {}
         self._last_enqueued: dict = {}
+        self.smt = None    # profile pcm
 
 
 @pytest.fixture

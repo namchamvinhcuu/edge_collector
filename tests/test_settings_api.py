@@ -64,6 +64,7 @@ def _valid_form():
         "EDGE_PRINT_POLL_INTERVAL_S": "3",
         "EDGE_SUBMIT_INTERVAL_S": "2",
         "EDGE_CONFIG_DEBOUNCE_S": "10",
+        "EDGE_SMT_OUTBOX_LIMIT_MB": "2048",
     }
 
 
@@ -896,3 +897,132 @@ def test_post_setup_without_fingerprint_field_skips_guard(client, tmp_path):
 
     assert resp.status_code == 200
     assert "Saved" in resp.text
+
+
+# ----------------------------------------------------------------------
+# smt-uplink-p1: EDGE_UPLINK_PROFILE / EDGE_SMT_KEY / EDGE_SMT_ALLOW_HTTP
+# ----------------------------------------------------------------------
+
+_SMT_TEST_KEY = "smt-form-key-123"  # secret-allow: test fixture, không phải credential thật
+
+
+def _smt_form(**overrides):
+    form = _valid_form()
+    form.update({"EDGE_UPLINK_PROFILE": "smt", "EDGE_SMT_KEY": _SMT_TEST_KEY,
+                 "EDGE_MAIN_URL": "https://coasia-odoo.example"})
+    form.update(overrides)
+    return form
+
+
+def test_validate_rejects_unknown_uplink_profile(client, tmp_path):
+    resp = client.post("/setup", data=_smt_form(EDGE_UPLINK_PROFILE="coasia"))
+
+    assert resp.status_code == 400
+    assert 'id="EDGE_UPLINK_PROFILE-error"' in resp.text
+    assert "Must be pcm or smt" in resp.text
+    assert not (tmp_path / ".env").exists()
+
+
+def test_validate_smt_profile_requires_key(client):
+    resp = client.post("/setup", data=_smt_form(EDGE_SMT_KEY="  "))
+
+    assert resp.status_code == 400
+    assert 'id="EDGE_SMT_KEY-error"' in resp.text
+    assert "Required when the uplink profile is smt" in resp.text
+
+
+def test_validate_smt_profile_requires_https_main_url(client):
+    resp = client.post("/setup", data=_smt_form(EDGE_MAIN_URL="http://coasia-odoo.local:8069"))
+
+    assert resp.status_code == 400
+    assert 'id="EDGE_MAIN_URL-error"' in resp.text
+    assert "requires https://" in resp.text
+
+
+@pytest.mark.parametrize("flag", ["true", "1", "yes", "on", "TRUE"])
+def test_validate_smt_profile_allows_http_when_flag_set(client, flag):
+    resp = client.post("/setup", data=_smt_form(EDGE_MAIN_URL="http://coasia-odoo.local:8069",
+                                                EDGE_SMT_ALLOW_HTTP=flag))
+
+    assert resp.status_code == 200, resp.text
+
+
+def test_validate_smt_profile_https_with_key_saves_and_hot_reloads_key(client, tmp_path):
+    resp = client.post("/setup", data=_smt_form())
+
+    assert resp.status_code == 200
+    content = (tmp_path / ".env").read_text()
+    assert "EDGE_UPLINK_PROFILE" in content and "smt" in content
+    assert _SMT_TEST_KEY in content
+    assert config.settings.smt_key == _SMT_TEST_KEY       # khóa hot-reload
+
+
+def test_post_setup_does_not_hot_reload_uplink_profile(client):
+    original = config.settings.uplink_profile
+
+    resp = client.post("/setup", data=_smt_form(
+        EDGE_UPLINK_PROFILE="smt" if original != "smt" else "pcm"))
+
+    assert resp.status_code == 200
+    assert config.settings.uplink_profile == original
+
+
+def test_validate_pcm_profile_ignores_smt_rules(client):
+    """Profile pcm (mặc định): http + không có khóa SMT vẫn hợp lệ như cũ."""
+    form = _valid_form()
+    form["EDGE_UPLINK_PROFILE"] = "pcm"
+    form["EDGE_SMT_KEY"] = ""
+
+    assert client.post("/setup", data=form).status_code == 200
+
+
+def test_validate_rejects_non_boolean_smt_allow_http(client):
+    resp = client.post("/setup", data=_smt_form(EDGE_SMT_ALLOW_HTTP="maybe"))
+
+    assert resp.status_code == 400
+    assert 'id="EDGE_SMT_ALLOW_HTTP-error"' in resp.text
+
+
+def test_validate_rejects_non_numeric_smt_outbox_limit(client):
+    resp = client.post("/setup", data=_smt_form(EDGE_SMT_OUTBOX_LIMIT_MB="lots"))
+
+    assert resp.status_code == 400
+    assert 'id="EDGE_SMT_OUTBOX_LIMIT_MB-error"' in resp.text
+
+
+def test_setup_get_renders_smt_key_as_password_and_profile_restart_badge(client):
+    resp = client.get("/setup")
+
+    assert resp.status_code == 200
+    assert re.search(r'<input type="password" class="[^"]*" id="EDGE_SMT_KEY"', resp.text)
+    assert re.search(r'<input type="text" class="[^"]*" id="EDGE_UPLINK_PROFILE"', resp.text)
+    assert "EDGE_UPLINK_PROFILE" in config.RESTART_REQUIRED_KEYS
+    assert resp.text.count(" restart</span>") == len(config.RESTART_REQUIRED_KEYS)
+
+
+def test_post_setup_refreshes_smt_client_base_url_when_profile_smt(tmp_path, monkeypatch):
+    monkeypatch.setattr(settings_api, "_ENV_PATH", tmp_path / ".env")
+    app = FastAPI()
+    app.include_router(settings_api.router)
+    calls = []
+
+    class FakeClient:
+        def __init__(self, name):
+            self.name = name
+
+        def refresh_base_url(self):
+            calls.append(self.name)
+
+    class FakeSmt:
+        client = FakeClient("smt")
+
+    class FakeAgent:
+        odoo = FakeClient("odoo")
+        smt = FakeSmt()
+
+    app.state.agent = FakeAgent()
+
+    resp = TestClient(app).post("/setup", data=_smt_form())
+
+    assert resp.status_code == 200
+    assert calls == ["odoo", "smt"]

@@ -144,3 +144,51 @@ def test_settings_mqtt_consumer_restart_required_keys_registered():
         assert config.settings.mqtt_consumer_forward == original
     finally:
         del os.environ["EDGE_MQTT_CONSUMER_FORWARD"]
+
+
+# ----------------------------------------------------------------------
+# smt-uplink-p1: EDGE_UPLINK_PROFILE (restart) + EDGE_SMT_* (hot-reload)
+# ----------------------------------------------------------------------
+
+def test_uplink_profile_is_restart_required_and_not_hot_reloaded(monkeypatch):
+    """EdgeAgent tạo task nền theo profile MỘT lần lúc start() - đổi profile
+    khi đang chạy không có tác dụng, nên reload() không được đụng tới."""
+    assert "EDGE_UPLINK_PROFILE" in config.RESTART_REQUIRED_KEYS
+    original = config.settings.uplink_profile
+    monkeypatch.setenv("EDGE_UPLINK_PROFILE", "smt" if original != "smt" else "pcm")
+
+    config.settings.reload()
+
+    assert config.settings.uplink_profile == original
+
+
+def test_smt_fields_hot_reload_in_place(monkeypatch):
+    monkeypatch.setenv("EDGE_SMT_KEY", "reloaded-key")  # secret-allow: test fixture
+    monkeypatch.setenv("EDGE_SMT_ALLOW_HTTP", "true")
+    monkeypatch.setenv("EDGE_SMT_OUTBOX_LIMIT_MB", "64")
+
+    config.settings.reload()
+
+    assert config.settings.smt_key == "reloaded-key"
+    assert config.settings.smt_allow_http is True
+    assert config.settings.smt_outbox_limit_mb == 64
+    for key in ("EDGE_SMT_KEY", "EDGE_SMT_ALLOW_HTTP", "EDGE_SMT_OUTBOX_LIMIT_MB"):
+        assert key not in config.RESTART_REQUIRED_KEYS
+
+
+def test_smt_key_removed_from_env_clears_on_reload(monkeypatch):
+    config.settings.smt_key = "old-key"  # secret-allow: test fixture
+    config.settings.smt_allow_http = True
+
+    config.settings.reload()             # conftest đã xóa mọi EDGE_* khỏi môi trường
+
+    assert config.settings.smt_key == ""
+    assert config.settings.smt_allow_http is False
+
+
+def test_smt_settings_defaults():
+    s = config.Settings()
+
+    assert s.uplink_profile == "pcm"
+    assert s.smt_allow_http is False
+    assert s.smt_outbox_limit_mb == 2048

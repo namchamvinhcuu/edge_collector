@@ -63,6 +63,19 @@ class Settings:
     # prefix, workflow Odoo không tự mở rộng được. Đọc mỗi request -> hot-reload.
     publish_topic_allow: str = os.environ.get("EDGE_PUBLISH_TOPIC_ALLOW", "")
 
+    # --- đường gửi lên Odoo (smt_uplink.py) ---------------------------------
+    # "pcm" = các vòng /pcm/api/v1/* cho pcm_base (mặc định, hành vi cũ);
+    # "smt" = chỉ các vòng /smt/api/v1/* cho coasia_smt_ingest. Task nền tạo
+    # một lần lúc start() nên cần restart (RESTART_REQUIRED_KEYS).
+    uplink_profile: str = os.environ.get("EDGE_UPLINK_PROFILE", "pcm").strip().lower()
+    # Khóa HMAC chiều edge -> Odoo, Odoo sinh ở form smt.edge. Đọc lại mỗi
+    # request -> hot-reload. KHÔNG log/echo.
+    smt_key: str = os.environ.get("EDGE_SMT_KEY", "")
+    # Chỉ cho dev: cho phép EDGE_MAIN_URL http:// ở profile smt. Mặc định từ
+    # chối - /config không chống replay và phản hồi không được ký.
+    smt_allow_http: bool = _bool("EDGE_SMT_ALLOW_HTTP", False)
+    smt_outbox_limit_mb: int = _int("EDGE_SMT_OUTBOX_LIMIT_MB", 2048)
+
     state_dir: Path = field(default_factory=lambda: Path(os.environ.get("EDGE_STATE_DIR", "./var")))
 
     # --- bên ĐỌC của đường MQTT (mqtt_consumer.py) -----------------------
@@ -147,6 +160,9 @@ class Settings:
         self.config_debounce_s = _int("EDGE_CONFIG_DEBOUNCE_S", self.config_debounce_s)
         self.setup_token = os.environ.get("EDGE_SETUP_TOKEN", "")
         self.publish_topic_allow = os.environ.get("EDGE_PUBLISH_TOPIC_ALLOW", "")
+        self.smt_key = os.environ.get("EDGE_SMT_KEY", "")
+        self.smt_allow_http = _bool("EDGE_SMT_ALLOW_HTTP", False)
+        self.smt_outbox_limit_mb = _int("EDGE_SMT_OUTBOX_LIMIT_MB", self.smt_outbox_limit_mb)
 
 
 settings = Settings()
@@ -159,7 +175,8 @@ RESTART_REQUIRED_KEYS = {"EDGE_LISTEN_HOST", "EDGE_LISTEN_PORT", "EDGE_STATE_DIR
                           "EDGE_MQTT_CONSUMER", "EDGE_MQTT_CONSUMER_URL",
                           "EDGE_MQTT_CONSUMER_USER", "EDGE_MQTT_CONSUMER_PASS",
                           "EDGE_MQTT_CONSUMER_TOPIC", "EDGE_MQTT_CONSUMER_STATUS_TOPIC",
-                          "EDGE_MQTT_CONSUMER_CLIENT_ID", "EDGE_MQTT_CONSUMER_FORWARD"}
+                          "EDGE_MQTT_CONSUMER_CLIENT_ID", "EDGE_MQTT_CONSUMER_FORWARD",
+                          "EDGE_UPLINK_PROFILE"}
 
 
 def reload_settings(path: Path = DOTENV_PATH) -> None:
