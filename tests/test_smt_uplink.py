@@ -240,6 +240,110 @@ def test_outbox_below_limit_accepts_b_types(up):
 
 
 # ======================================================================
+# enqueue_event - luật count/avg của metric.agg (smt-metric-agg-guard, D32)
+# Odoo đưa metric.agg sai luật vào dead-letter và không gửi lại -> edge phải
+# chặn ngay (ValueError), không ghi gì vào outbox.
+# ======================================================================
+
+_COUNT_MAX = 2 ** 31 - 1
+
+METRIC_AGG_REJECT = [
+    pytest.param({"count": 5}, id="count>0-avg-absent"),
+    pytest.param({"count": 5, "avg": None}, id="count>0-avg-null"),
+    pytest.param({"count": 1, "avg": "1.5"}, id="avg-string"),
+    pytest.param({"count": 1, "avg": True}, id="avg-bool"),
+    pytest.param({"count": 1, "avg": math.nan}, id="avg-nan"),
+    pytest.param({"count": 1, "avg": math.inf}, id="avg-inf"),
+    pytest.param({"count": 1, "avg": -math.inf}, id="avg-neg-inf"),
+    pytest.param({"count": -1, "avg": 1.0}, id="count-negative"),
+    pytest.param({"count": -1}, id="count-negative-no-avg"),
+    pytest.param({"count": _COUNT_MAX + 1, "avg": 1.0}, id="count-over-int32"),
+    pytest.param({"count": "5", "avg": 1.0}, id="count-string"),
+    pytest.param({"count": True, "avg": 1.0}, id="count-bool-true"),
+    pytest.param({"count": False}, id="count-bool-false"),
+    pytest.param({"count": [1], "avg": 1.0}, id="count-list"),
+    pytest.param({"count": math.nan, "avg": 1.0}, id="count-nan"),
+    pytest.param({"count": math.inf, "avg": 1.0}, id="count-inf"),
+]
+
+METRIC_AGG_ACCEPT = [
+    pytest.param({}, id="no-count-no-avg"),
+    pytest.param({"count": None}, id="count-null"),
+    pytest.param({"avg": 1.5}, id="avg-only"),
+    pytest.param({"count": 0}, id="count-zero-no-avg"),
+    pytest.param({"count": 0, "avg": None}, id="count-zero-avg-null"),
+    pytest.param({"count": 3, "avg": 0}, id="avg-zero"),
+    pytest.param({"count": 3, "avg": 0.0}, id="avg-zero-float"),
+    pytest.param({"count": 3, "avg": -2.5}, id="avg-negative"),
+    pytest.param({"count": 2.0, "avg": 1.25}, id="count-float"),
+    pytest.param({"count": _COUNT_MAX, "avg": 1.0}, id="count-exactly-int32-max"),
+]
+
+
+def test_metric_agg_count_max_is_int32():
+    assert smt_uplink.METRIC_AGG_COUNT_MAX == _COUNT_MAX == 2147483647
+
+
+@pytest.mark.parametrize("data", METRIC_AGG_REJECT)
+def test_metric_agg_rule_violation_raises_and_stores_nothing(up, data):
+    pending_before = _pending(up)
+
+    with pytest.raises(ValueError, match="metric.agg"):
+        up.enqueue_event("metric.agg", "L1", "AOI", data)
+
+    assert _pending(up) == pending_before == 0
+    assert up.stats["dropped_b"] == 0
+
+
+@pytest.mark.parametrize("data", METRIC_AGG_ACCEPT)
+def test_metric_agg_valid_is_stored(up, data):
+    eid = up.enqueue_event("metric.agg", "L1", "AOI", data)
+
+    assert eid is not None and uuid.UUID(eid).version == 4
+    assert _outbox_ids(up) == [eid]
+    stored = json.loads(up.store._cx.execute("SELECT payload FROM smt_outbox").fetchone()[0])
+    assert stored["type"] == "metric.agg" and stored["data"] == data
+
+
+@pytest.mark.parametrize("data", METRIC_AGG_REJECT)
+def test_metric_agg_rule_violation_raises_even_when_outbox_full(up, data):
+    """Luồng B bỏ event khi outbox đầy (trả None) - metric.agg sai luật vẫn phải
+    nổ ValueError, không được lẫn vào đường drop im lặng."""
+    settings.smt_outbox_limit_mb = 1
+    up.enqueue_event("board.completed", "L1", "AOI", {"blob": "x" * (1024 * 1024 + 10)})
+    pending_before = _pending(up)
+
+    with pytest.raises(ValueError, match="metric.agg"):
+        up.enqueue_event("metric.agg", "L1", "AOI", data)
+
+    assert _pending(up) == pending_before
+    assert up.stats["dropped_b"] == 0
+    assert up.store.kv_get("smt_dropped_b") is None
+
+
+def test_metric_agg_valid_when_outbox_full_is_dropped_not_raised(up):
+    settings.smt_outbox_limit_mb = 1
+    up.enqueue_event("board.completed", "L1", "AOI", {"blob": "x" * (1024 * 1024 + 10)})
+    pending_before = _pending(up)
+
+    eid = up.enqueue_event("metric.agg", "L1", "AOI", {"count": 4, "avg": 2.0})
+
+    assert eid is None
+    assert _pending(up) == pending_before
+    assert up.stats["dropped_b"] == 1
+
+
+@pytest.mark.parametrize("type_", sorted((TYPES_A | TYPES_B) - {"metric.agg"}))
+def test_metric_agg_rule_does_not_apply_to_other_types(up, type_):
+    """count > 0 không có avg chỉ sai với metric.agg; counter/board.* giữ nguyên."""
+    eid = up.enqueue_event(type_, "L1", "AOI", {"count": 5})
+    eid2 = up.enqueue_event(type_, "L1", "AOI", {"count": -1, "avg": None})
+
+    assert eid is not None and eid2 is not None
+    assert _outbox_ids(up) == [eid, eid2]
+
+
+# ======================================================================
 # send_once - envelope + kết quả theo event_id
 # ======================================================================
 

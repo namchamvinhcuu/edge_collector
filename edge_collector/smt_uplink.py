@@ -26,6 +26,7 @@ import asyncio
 import datetime
 import json
 import logging
+import math
 import random
 import time
 import uuid
@@ -55,9 +56,33 @@ MAX_BATCH_BYTES = 1_000_000 - 4096
 # (mỗi event cần ~2*log2(500) = 18 request), chặn vòng chia đôi bắn hàng trăm
 # request khi Odoo trả 400 cho MỌI thứ.
 MAX_REQUESTS_PER_ROUND = 24
+# Trần int32 của cột count bên Odoo (vượt -> 'count' is out of range).
+METRIC_AGG_COUNT_MAX = 2 ** 31 - 1
 BACKOFF_BASE_S = 1.0
 BACKOFF_CAP_S = 30.0
 BACKOFF_JITTER = 0.2
+
+
+def _is_number(v) -> bool:
+    return isinstance(v, (int, float)) and not isinstance(v, bool)
+
+
+def _check_metric_agg(data: dict) -> None:
+    """Luật avg của Odoo (D32, 2026-10-29): count > 0 bắt buộc có avg hữu hạn,
+    count không âm, không vượt int32. Vi phạm thì Odoo đưa vào dead-letter và
+    không bao giờ gửi lại - chặn sớm ở edge để mapper sai lộ ra ngay."""
+    count = data.get("count")
+    if count is None:
+        return                            # phút rảnh: không có count -> không cần avg
+    if not _is_number(count):
+        raise ValueError("metric.agg: count phải là số, nhận %r" % (count,))
+    if not math.isfinite(count) or count < 0 or count > METRIC_AGG_COUNT_MAX:
+        raise ValueError("metric.agg: count ngoài khoảng 0..%d: %r" % (METRIC_AGG_COUNT_MAX, count))
+    if count > 0:
+        avg = data.get("avg")
+        if not _is_number(avg) or not math.isfinite(avg):
+            raise ValueError("metric.agg: count=%r > 0 nhưng avg thiếu hoặc không hữu hạn: %r"
+                             % (count, avg))
 
 
 def iso_utc_ms(epoch_s: float) -> str:
@@ -88,9 +113,12 @@ class SmtUplink:
                       ts: Optional[float] = None) -> Optional[str]:
         """Ghi 1 sự kiện vào outbox, trả event_id; None khi bị bỏ vì outbox
         đầy (chỉ luồng B). ValueError khi type lạ hoặc data có số không hữu
-        hạn (NaN/Infinity) - lỗi của mapper, không được nuốt."""
+        hạn (NaN/Infinity) hoặc metric.agg vi phạm luật count/avg - lỗi của
+        mapper, không được nuốt."""
         if type_ not in TYPES_A and type_ not in TYPES_B:
             raise ValueError("loại sự kiện SMT không hợp lệ: %r" % type_)
+        if type_ == "metric.agg":
+            _check_metric_agg(data)
         limit = settings.smt_outbox_limit_mb * 1024 * 1024
         used = self.store.smt_outbox_stats()["bytes"]
         if used >= limit:
