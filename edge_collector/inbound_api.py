@@ -81,6 +81,11 @@ async def _downlink_auth_error(request: Request) -> Optional[str]:
         return "X-Edge-Code sai"
     if not code or not hmac.compare_digest(code.encode(), settings.edge_code.encode()):
         return "X-Edge-Code %s" % ("sai" if code else "thiếu")
+    # Profile acm: downlink pcm bị TẮT. `downlink_key` cũ (kv) còn sót từ lần ghép
+    # pcm_base trước đó nên KHÔNG được coi là bằng chứng - nếu không, một Odoo pcm cũ
+    # vẫn ghi được xuống thiết bị qua /api/command, vòng qua EDGE_ACM_COMMANDS=false.
+    if getattr(getattr(request.app.state, "agent", None), "acm", None) is not None:
+        return "profile acm: downlink pcm tắt"
     nonce = h.get("x-edge-nonce")
     if not ts or not sig or not nonce:
         return "thiếu X-Edge-Ts/X-Edge-Nonce/X-Edge-Sig"

@@ -13,7 +13,8 @@ import random
 import time
 import uuid
 
-from .config import settings
+from .acm_uplink import AcmUplink
+from .config import UPLINK_PROFILES, settings
 from .manager import SourceManager
 from .mqtt_consumer import MqttConsumer
 from .odoo_client import OdooClient
@@ -99,9 +100,11 @@ class EdgeAgent:
         self._flush_dropped = 0           # item bị bỏ vì vượt FLUSH_REQUEUE_MAX_ITEMS
         # Profile smt (Odoo không có pcm_base): thay toàn bộ các vòng /pcm/api/v1/*
         # bằng đường gửi sự kiện SMT - xem smt_uplink.py.
-        if settings.uplink_profile not in ("pcm", "smt"):
+        if settings.uplink_profile not in UPLINK_PROFILES:
             _logger.error("EDGE_UPLINK_PROFILE=%r không hợp lệ, dùng pcm", settings.uplink_profile)
         self.smt = SmtUplink(self.store) if settings.uplink_profile == "smt" else None
+        # Profile acm (hub Odoo V2): cũng thay các vòng /pcm/api/v1/*, xem acm_uplink.py.
+        self.acm = AcmUplink(self.store) if settings.uplink_profile == "acm" else None
 
     # 29/09 (contract chốt với pcm_base): channel có must_send_every=False (không
     # phải counter/trigger/raw-forward - xem manager.channel_meta_for()) được phép
@@ -147,6 +150,8 @@ class EdgeAgent:
             _logger.exception("lỗi ghi history cho %s/%s", serial, ch)
         if self.smt is not None:
             return    # profile smt: không có _flush_loop/_sender_loop của pcm
+        if self.acm is not None:
+            return    # profile acm: chưa có đường gửi (acm_outbox - bước 11); chỉ ghi history
         if self._should_skip_duplicate(serial, ch, v, s, q, stable):
             return
         item = {"ch": ch, "v": v, "s": s, "q": int(q or 0), "stable": stable}
@@ -164,6 +169,9 @@ class EdgeAgent:
             # Odoo SMT không có /pcm/api/v1/heartbeat; gọi vào đó còn gửi kèm
             # X-API-Key pcm cũ (nếu edge từng ghép với pcm_base) sang server khác.
             return {"ok": False, "error": "profile smt: không chuyển heartbeat node"}
+        if self.acm is not None:
+            # Odoo V2 không có /pcm/api/v1/heartbeat; không gửi X-API-Key pcm cũ sang server khác.
+            return {"ok": False, "error": "profile acm: không chuyển heartbeat node"}
         return await self.odoo.heartbeat(serial, meta)
 
     def _mqtt_connected(self) -> bool:
@@ -177,6 +185,11 @@ class EdgeAgent:
             _logger.info("profile smt: tắt các vòng /pcm/api/v1/*, gửi sự kiện SMT")
             self._tasks = [asyncio.create_task(self._gc_loop())]
             await self.smt.start()
+            return
+        if self.acm is not None:
+            _logger.info("profile acm: tắt các vòng /pcm/api/v1/*, đường gửi hub V2")
+            self._tasks = [asyncio.create_task(self._gc_loop())]
+            await self.acm.start()
             return
         self._tasks = [
             asyncio.create_task(self._hello_loop()),
@@ -195,6 +208,8 @@ class EdgeAgent:
         await asyncio.gather(*self._tasks, return_exceptions=True)
         if self.smt is not None:
             await self.smt.stop()
+        if self.acm is not None:
+            await self.acm.stop()
         await self.mqtt_consumer.stop()
         await self.manager.shutdown()
         await self.odoo.aclose()

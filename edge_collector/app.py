@@ -112,7 +112,7 @@ def create_app() -> FastAPI:
     async def healthz():
         agent: EdgeAgent = app.state.agent
         mqtt_stats = agent.mqtt_consumer.stats
-        return {
+        body = {
             "ok": True,
             "config_rev": agent.manager.config_rev,
             "outbox": agent.store.outbox_count(),
@@ -144,6 +144,11 @@ def create_app() -> FastAPI:
                 if k in ("outbox_pending", "outbox_bytes", "outbox_oldest_age_s", "quarantine",
                          "dropped_b", "last_ok_ts")},
         }
+        if agent.acm is not None:
+            # Chỉ profile acm mới có khóa này (pcm/smt giữ NGUYÊN bộ khóa cũ); chỉ trạng
+            # thái thô - không khóa, không URL, không nội dung lỗi.
+            body["acm"] = agent.acm.status()
+        return body
 
     return app
 

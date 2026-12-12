@@ -41,6 +41,7 @@ class _FakeAgent:
         self._pending: dict = {}
         self._last_enqueued: dict = {}
         self.smt = None    # profile pcm
+        self.acm = None    # profile pcm
 
 
 @pytest.fixture

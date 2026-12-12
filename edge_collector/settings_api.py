@@ -56,7 +56,10 @@ from fastapi import APIRouter, Request
 from fastapi.responses import HTMLResponse, Response
 
 from . import inbound_api
-from .config import DOTENV_PATH, RESTART_REQUIRED_KEYS, reload_settings, settings
+from .config import (ACM_CHANNELS_MAX, ACM_NODES_MAX, ACM_OUTBOX_ROWS_MAX,
+                     ACM_REPLAY_WINDOW_S_MAX, ACM_SERIAL_PREFIX_RE, DOTENV_PATH,
+                     RESTART_REQUIRED_KEYS, UPLINK_PROFILES, normalize_acm_url,
+                     reload_settings, settings)
 
 router = APIRouter()
 _logger = logging.getLogger("edge.setup")
@@ -76,6 +79,8 @@ _GROUPS = [
      "How often this edge talks to Odoo."),
     ("mqtt", "MQTT broker",
      "The factory broker this edge reads from and sends node commands through."),
+    ("acm", "Odoo V2 uplink (profile acm)",
+     "Only used when the uplink profile is acm: this edge enrols with the Odoo V2 hub."),
 ]
 
 _FIELDS = [
@@ -85,8 +90,9 @@ _FIELDS = [
      "hint": "Must match pcm.edge.code in Odoo - leave blank to auto-generate on first run",
      "group": "connection"},
     {"key": "EDGE_UPLINK_PROFILE", "label": "Uplink profile", "default": "pcm",
-     "hint": "pcm | smt - pcm talks to pcm_base (/pcm/api/v1/*); smt sends SMT events "
-             "to coasia_smt_ingest (/smt/api/v1/*) and switches the pcm loops off",
+     "hint": "pcm | smt | acm - pcm talks to pcm_base (/pcm/api/v1/*); smt sends SMT events "
+             "to coasia_smt_ingest (/smt/api/v1/*); acm enrols with the Odoo V2 hub "
+             "(/pcm/v2/edge/*). smt and acm switch the pcm loops off",
      "group": "connection"},
     {"key": "EDGE_SMT_KEY", "label": "SMT uplink key", "default": "",
      "hint": "Copied from the smt.edge form in Odoo - signs every SMT request (profile smt only)",
@@ -102,6 +108,45 @@ _FIELDS = [
              "queue: when full the OLDEST rows are dropped (and counted in /healthz "
              "outbox_dropped) - data loss on purpose, to protect the edge's disk",
      "group": "network"},
+    {"key": "EDGE_ACM_URL", "label": "Odoo V2 URL", "default": "",
+     "hint": "Root https:// URL of the Odoo V2 server (profile acm only). Blank = the acm "
+             "profile sends nothing. Changing it needs a restart",
+     "group": "acm"},
+    {"key": "EDGE_ACM_NAME", "label": "Edge name (V2)", "default": "",
+     "hint": "Up to 64 characters, shown in Odoo's approval dialog; used only when this "
+             "edge first registers", "group": "acm"},
+    {"key": "EDGE_ACM_CONTACT", "label": "Contact (V2)", "default": "",
+     "hint": "Up to 128 characters (e-mail / phone of the person to ask about this edge); "
+             "used only when this edge first registers", "group": "acm"},
+    {"key": "EDGE_ACM_SERIAL_PREFIX", "label": "Node serial prefix", "default": "",
+     "hint": "Blank = none. Up to 16 characters (letters, digits, . _ -; e.g. PC190-) put in "
+             "front of every serial this edge announces, because Odoo requires node serials "
+             "to be unique across ALL edges. Frozen once the first node was announced",
+     "group": "acm"},
+    {"key": "EDGE_ACM_SOURCES_FILE", "label": "Sources file", "default": "",
+     "hint": "JSON file describing the local sources/devices (Odoo V2 sends none). Blank = "
+             "acm_sources.json inside the state directory", "group": "acm"},
+    {"key": "EDGE_ACM_COMMANDS", "label": "Accept Odoo commands", "default": "false",
+     "hint": "true | false - kill switch for `cmd` messages that WRITE to real devices. "
+             "Default false; even when true only channels explicitly allowed in the "
+             "sources file are written", "group": "acm"},
+    {"key": "EDGE_ACM_CMD_SUPPRESS_S", "label": "Duplicate command window (s)", "default": "2",
+     "hint": "An identical command (same node, channel and value) inside this window is "
+             "ignored - Odoo commands carry no id, so a redelivery cannot be told apart",
+     "group": "acm"},
+    {"key": "EDGE_ACM_REPLAY_WINDOW_S", "label": "Replay window (s)", "default": "120",
+     "hint": "After a reconnect, batches delivered in the last N seconds are sent again "
+             "(Odoo drops duplicates). 0 = off", "group": "acm"},
+    {"key": "EDGE_ACM_MAX_NODES", "label": "Max nodes", "default": "200",
+     "hint": "Cap on auto-created nodes; readings of further serials are dropped and counted",
+     "group": "acm"},
+    {"key": "EDGE_ACM_MAX_CHANNELS", "label": "Max channels per node", "default": "64",
+     "hint": "Cap on channels per node; further channels are dropped and counted",
+     "group": "acm"},
+    {"key": "EDGE_ACM_OUTBOX_MAX_ROWS", "label": "Acm outbox row limit", "default": "0",
+     "hint": "0 = unlimited (default). A positive number caps the offline reading queue of "
+             "the acm profile: when full the OLDEST readings are dropped and counted - data "
+             "loss on purpose, to protect the edge's disk", "group": "acm"},
     {"key": "EDGE_NAME", "label": "Display name", "default": "",
      "hint": "Name Odoo assigns the pcm.edge record on first self-registration",
      "group": "connection"},
@@ -181,6 +226,11 @@ _INT_FIELDS = {"EDGE_LISTEN_PORT", "EDGE_HELLO_INTERVAL_S", "EDGE_HEARTBEAT_INTE
                "EDGE_CONFIG_POLL_INTERVAL_S", "EDGE_PRINT_POLL_INTERVAL_S",
                "EDGE_CONFIG_DEBOUNCE_S", "EDGE_SMT_OUTBOX_LIMIT_MB"}
 _FLOAT_FIELDS = {"EDGE_SUBMIT_INTERVAL_S"}
+# Profile acm: số nguyên + giá trị tối thiểu (ô trống = mặc định, xem _validate).
+_ACM_INT_FIELDS = {"EDGE_ACM_REPLAY_WINDOW_S": (0, ACM_REPLAY_WINDOW_S_MAX),
+                   "EDGE_ACM_MAX_NODES": (1, ACM_NODES_MAX),
+                   "EDGE_ACM_MAX_CHANNELS": (1, ACM_CHANNELS_MAX),
+                   "EDGE_ACM_OUTBOX_MAX_ROWS": (0, ACM_OUTBOX_ROWS_MAX)}
 
 _ICON_CHECK = ('<svg width="16" height="16" viewBox="0 0 20 20" fill="none" aria-hidden="true">'
                '<path d="M5 10.5L8.5 14L15 6.5" stroke="currentColor" stroke-width="2" '
@@ -524,8 +574,14 @@ def _validate(values: dict) -> Dict[str, List[str]]:
         if v and v not in ("true", "false", "1", "0", "yes", "no", "on", "off"):
             add(key, "Must be true or false")
     profile = (values.get("EDGE_UPLINK_PROFILE") or "pcm").strip().lower()
-    if profile not in ("pcm", "smt"):
-        add("EDGE_UPLINK_PROFILE", "Must be pcm or smt")
+    if profile not in UPLINK_PROFILES:
+        add("EDGE_UPLINK_PROFILE", "Must be pcm or smt (or acm)")
+    elif profile == "acm":
+        # Khóa edge đi trong body của /register và là mật khẩu MQTT của hub:
+        # CHỈ qua https (không có ngoại lệ http cho dev như smt).
+        if not normalize_acm_url(values.get("EDGE_ACM_URL")):
+            add("EDGE_ACM_URL", "Profile acm requires an https:// Odoo V2 URL (host, optional "
+                                "port/path; no user:password, query or #fragment)")
     elif profile == "smt":
         if not (values.get("EDGE_SMT_KEY") or "").strip():
             add("EDGE_SMT_KEY", "Required when the uplink profile is smt")
@@ -561,6 +617,39 @@ def _validate(values: dict) -> Dict[str, List[str]]:
                 add(key, "Must be a finite positive number (not nan/inf)")
         except ValueError:
             add(key, "Must be a number")
+    # Profile acm. Ô trống = mặc định (hợp lệ); khác trống thì phải đúng kiểu.
+    # Kiểm tra bất kể profile để giá trị sai không nằm chờ sẵn trong .env.
+    for key, (minimum, maximum) in _ACM_INT_FIELDS.items():
+        raw = (values.get(key) or "").strip()
+        if raw:
+            try:
+                if not minimum <= int(raw) <= maximum:
+                    add(key, "Must be an integer between %d and %d" % (minimum, maximum))
+            except ValueError:
+                add(key, "Must be an integer")
+    raw = (values.get("EDGE_ACM_CMD_SUPPRESS_S") or "").strip()
+    if raw:
+        try:
+            fval = float(raw)
+            if not math.isfinite(fval) or fval < 0:
+                add("EDGE_ACM_CMD_SUPPRESS_S", "Must be a finite number >= 0 (not nan/inf)")
+        except ValueError:
+            add("EDGE_ACM_CMD_SUPPRESS_S", "Must be a number")
+    raw = (values.get("EDGE_ACM_COMMANDS") or "").strip().lower()
+    if raw and raw not in ("true", "false", "1", "0", "yes", "no", "on", "off"):
+        add("EDGE_ACM_COMMANDS", "Must be true or false")
+    if len((values.get("EDGE_ACM_NAME") or "").strip()) > 64:
+        add("EDGE_ACM_NAME", "At most 64 characters")
+    if len((values.get("EDGE_ACM_CONTACT") or "").strip()) > 128:
+        add("EDGE_ACM_CONTACT", "At most 128 characters")
+    prefix = (values.get("EDGE_ACM_SERIAL_PREFIX") or "").strip()
+    if prefix and not re.fullmatch(ACM_SERIAL_PREFIX_RE, prefix):
+        add("EDGE_ACM_SERIAL_PREFIX",
+            "Up to 16 characters: letters, digits, . _ - (the first one a letter or digit)")
+    acm_url = (values.get("EDGE_ACM_URL") or "").strip()
+    if acm_url and "EDGE_ACM_URL" not in errors and not normalize_acm_url(acm_url):
+        add("EDGE_ACM_URL", "Must be a plain https:// URL (host, optional port/path; no "
+                            "user:password, query or #fragment) or be left blank")
     port = values.get("EDGE_LISTEN_PORT", "")
     if port.isdigit() and not (1 <= int(port) <= 65535):
         add("EDGE_LISTEN_PORT", "Must be in the range 1-65535")

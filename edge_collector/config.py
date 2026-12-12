@@ -2,10 +2,13 @@
 """Cấu hình tiến trình, đọc từ biến môi trường (.env). Không liên quan Odoo config_rev
 - đó là cấu hình KÊNH/NGUỒN, tải động bằng odoo_client + manager, không nằm ở đây.
 """
+import logging
+import math
 import os
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from dotenv import find_dotenv, load_dotenv
 
@@ -25,6 +28,78 @@ def _int(name, default):
         return int(os.environ.get(name, default))
     except (TypeError, ValueError):
         return default
+
+
+def _float(name, default):
+    """Số thực HỮU HẠN và >= 0, ngược lại về default (nan/inf/âm không bao giờ
+    thành cấu hình hợp lệ)."""
+    try:
+        val = float(os.environ.get(name, default))
+    except (TypeError, ValueError):
+        return default
+    return val if math.isfinite(val) and val >= 0 else default
+
+
+def _int_in(name, default, lo, hi):
+    """Số nguyên trong [lo, hi], ngược lại (trống/rác/âm/quá lớn) về ĐÚNG default -
+    không kẹp về biên: giá trị sai tay trong .env không được tự thành cấu hình khác."""
+    val = _int(name, default)
+    return val if lo <= val <= hi else default
+
+
+def normalize_acm_url(raw) -> str:
+    """URL gốc Odoo V2 đã chuẩn hóa, hoặc "" nếu KHÔNG dùng được (fail-closed).
+    Chấp nhận đúng: scheme https (không phân biệt hoa/thường), có hostname, cổng
+    hợp lệ nếu có, KHÔNG user:password, KHÔNG query/fragment, KHÔNG khoảng
+    trắng/ký tự điều khiển. Khóa edge đi trong body /register và là mật khẩu MQTT
+    của hub nên chỉ gửi tới một https base rõ ràng. Cả /setup lẫn acm_client dùng
+    chung hàm này - .env sửa tay không vượt được kiểm tra của form."""
+    if not isinstance(raw, str):
+        return ""
+    url = raw.strip()
+    if not url or any(c.isspace() or ord(c) < 32 or ord(c) == 127 for c in url):
+        return ""
+    if "\\" in url:      # httpx/urllib đọc "\" khác nhau (đổi host ngầm) - từ chối hẳn
+        return ""
+    try:
+        parts = urlsplit(url)
+        host, port = parts.hostname, parts.port
+    except ValueError:
+        return ""
+    if port == 0 or parts.netloc.endswith(":"):      # cổng 0 / "host:" rỗng
+        return ""
+    if (parts.scheme.lower() != "https" or not host or parts.username is not None
+            or parts.password is not None or parts.query or parts.fragment
+            or "?" in url or "#" in url or "@" in parts.netloc):
+        return ""
+    return "https://" + parts.netloc + parts.path.rstrip("/")
+
+
+def _acm_url_from_env() -> str:
+    raw = os.environ.get("EDGE_ACM_URL", "")
+    url = normalize_acm_url(raw)
+    if raw.strip() and not url:
+        # KHÔNG in giá trị (có thể chứa user:password); chỉ nói lý do.
+        logging.getLogger("edge.config").warning(
+            "EDGE_ACM_URL is not a plain https:// URL (host, optional port/path; no "
+            "user:password, query or #fragment) - ignored, profile acm will send nothing")
+    return url
+
+
+# Mặc định profile acm (xem Settings.acm_*). Hằng số riêng để reload() dùng lại
+# - ô trống/xoá khỏi .env phải về ĐÚNG mặc định, không giữ giá trị cũ.
+ACM_CMD_SUPPRESS_S_DEFAULT = 2.0
+ACM_REPLAY_WINDOW_S_DEFAULT = 120
+ACM_MAX_NODES_DEFAULT = 200
+ACM_MAX_CHANNELS_DEFAULT = 64
+ACM_REPLAY_WINDOW_S_MAX = 86400
+ACM_NODES_MAX = 10000
+ACM_CHANNELS_MAX = 10000
+ACM_OUTBOX_ROWS_MAX = 10 ** 9
+ACM_NAME_MAX = 64
+ACM_CONTACT_MAX = 128
+ACM_SERIAL_PREFIX_RE = r"[A-Za-z0-9][A-Za-z0-9._-]{0,15}"   # rỗng cũng hợp lệ (xem settings_api)
+UPLINK_PROFILES = ("pcm", "smt", "acm")
 
 
 def _bool(name, default=False):
@@ -85,6 +160,39 @@ class Settings:
     # có chủ đích, chỉ bật khi đĩa edge quan trọng hơn lịch sử offline. Đọc mỗi
     # lần flush -> hot-reload.
     outbox_max_rows: int = max(_int("EDGE_OUTBOX_MAX_ROWS", 0), 0)
+
+    # --- profile "acm": hub V2 của pcm_ppd_pod (acm_uplink.py, sẽ thêm) ------
+    # Mặc định TẮT (EDGE_UPLINK_PROFILE=pcm). Bảng hot/restart (plan D20):
+    #   restart: EDGE_UPLINK_PROFILE, EDGE_ACM_URL (RESTART_REQUIRED_KEYS, KHÔNG có
+    #            trong reload());
+    #   hot:     mọi key còn lại - đọc tại lúc dùng, reload() cập nhật tại chỗ.
+    # URL gốc của Odoo V2 (/pcm/v2/edge/*). RỖNG = fail-closed: profile acm
+    # không gửi một request nào ra ngoài.
+    # Đã chuẩn hóa (normalize_acm_url): URL không dùng được -> "" (fail-closed).
+    acm_url: str = _acm_url_from_env()
+    # Chỉ dùng lúc register; cắt về trần độ dài ở đây vì .env sửa tay không qua /setup.
+    acm_name: str = os.environ.get("EDGE_ACM_NAME", "").strip()[:ACM_NAME_MAX]
+    acm_contact: str = os.environ.get("EDGE_ACM_CONTACT", "").strip()[:ACM_CONTACT_MAX]
+    # File JSON nguồn đo cục bộ (V2 không có config pull). Rỗng = <state_dir>/acm_sources.json,
+    # suy ra LÚC DÙNG (không bake ở import: test đặt state_dir sau khi import).
+    acm_sources_file: str = os.environ.get("EDGE_ACM_SOURCES_FILE", "").strip()
+    # Tiền tố gắn vào MỌI serial edge này announce (serial node là duy nhất toàn
+    # hệ thống ở Odoo V2). Bị ĐÓNG BĂNG ở lần announce đầu - sửa sau đó bị bỏ qua
+    # kèm cảnh báo (làm ở acm_nodes).
+    acm_serial_prefix: str = os.environ.get("EDGE_ACM_SERIAL_PREFIX", "").strip()
+    # Công tắc tổng cho lệnh `_down cmd` ghi xuống thiết bị thật. Mặc định TẮT.
+    acm_commands: bool = _bool("EDGE_ACM_COMMANDS", False)
+    # Cửa sổ chặn lệnh trùng (cùng serial+kênh+giá trị) - V2 `cmd` không có id/ts.
+    acm_cmd_suppress_s: float = _float("EDGE_ACM_CMD_SUPPRESS_S", ACM_CMD_SUPPRESS_S_DEFAULT)
+    # Gửi lại các batch đã PUBACK sau mỗi lần reconnect (Odoo dedupe); 0 = tắt.
+    acm_replay_window_s: int = _int_in("EDGE_ACM_REPLAY_WINDOW_S", ACM_REPLAY_WINDOW_S_DEFAULT,
+                                       0, ACM_REPLAY_WINDOW_S_MAX)
+    # Trần số node tự tạo / số kênh mỗi node (cap chống tràn khi node đẩy serial bừa).
+    acm_max_nodes: int = _int_in("EDGE_ACM_MAX_NODES", ACM_MAX_NODES_DEFAULT, 1, ACM_NODES_MAX)
+    acm_max_channels: int = _int_in("EDGE_ACM_MAX_CHANNELS", ACM_MAX_CHANNELS_DEFAULT,
+                                    1, ACM_CHANNELS_MAX)
+    # Trần số DÒNG ĐO (readings) của outbox acm; 0 = không giới hạn (mặc định).
+    acm_outbox_max_rows: int = _int_in("EDGE_ACM_OUTBOX_MAX_ROWS", 0, 0, ACM_OUTBOX_ROWS_MAX)
 
     state_dir: Path = field(default_factory=lambda: Path(os.environ.get("EDGE_STATE_DIR", "./var")))
 
@@ -177,6 +285,21 @@ class Settings:
         # Mặc định 0 (KHÔNG phải giá trị cũ): ô trống/xoá khỏi .env = "không giới
         # hạn" phải có hiệu lực ngay, nếu không trần cũ vẫn âm thầm bỏ dữ liệu.
         self.outbox_max_rows = max(_int("EDGE_OUTBOX_MAX_ROWS", 0), 0)
+        # profile acm: mọi key HOT trừ EDGE_ACM_URL (restart, không reload ở đây).
+        # Ô trống/rác về đúng mặc định AN TOÀN, không giữ giá trị cũ (nhất là
+        # acm_outbox_max_rows - cùng quy tắc với outbox_max_rows ở trên).
+        self.acm_name = os.environ.get("EDGE_ACM_NAME", "").strip()[:ACM_NAME_MAX]
+        self.acm_contact = os.environ.get("EDGE_ACM_CONTACT", "").strip()[:ACM_CONTACT_MAX]
+        self.acm_sources_file = os.environ.get("EDGE_ACM_SOURCES_FILE", "").strip()
+        self.acm_serial_prefix = os.environ.get("EDGE_ACM_SERIAL_PREFIX", "").strip()
+        self.acm_commands = _bool("EDGE_ACM_COMMANDS", False)
+        self.acm_cmd_suppress_s = _float("EDGE_ACM_CMD_SUPPRESS_S", ACM_CMD_SUPPRESS_S_DEFAULT)
+        self.acm_replay_window_s = _int_in("EDGE_ACM_REPLAY_WINDOW_S",
+                                           ACM_REPLAY_WINDOW_S_DEFAULT, 0, ACM_REPLAY_WINDOW_S_MAX)
+        self.acm_max_nodes = _int_in("EDGE_ACM_MAX_NODES", ACM_MAX_NODES_DEFAULT, 1, ACM_NODES_MAX)
+        self.acm_max_channels = _int_in("EDGE_ACM_MAX_CHANNELS", ACM_MAX_CHANNELS_DEFAULT,
+                                        1, ACM_CHANNELS_MAX)
+        self.acm_outbox_max_rows = _int_in("EDGE_ACM_OUTBOX_MAX_ROWS", 0, 0, ACM_OUTBOX_ROWS_MAX)
 
 
 settings = Settings()
@@ -190,7 +313,7 @@ RESTART_REQUIRED_KEYS = {"EDGE_LISTEN_HOST", "EDGE_LISTEN_PORT", "EDGE_STATE_DIR
                           "EDGE_MQTT_CONSUMER_USER", "EDGE_MQTT_CONSUMER_PASS",
                           "EDGE_MQTT_CONSUMER_TOPIC", "EDGE_MQTT_CONSUMER_STATUS_TOPIC",
                           "EDGE_MQTT_CONSUMER_CLIENT_ID", "EDGE_MQTT_CONSUMER_FORWARD",
-                          "EDGE_UPLINK_PROFILE"}
+                          "EDGE_UPLINK_PROFILE", "EDGE_ACM_URL"}
 
 
 def reload_settings(path: Path = DOTENV_PATH) -> None:
