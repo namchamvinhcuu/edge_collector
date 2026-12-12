@@ -176,6 +176,78 @@ def test_smt_fields_hot_reload_in_place(monkeypatch):
         assert key not in config.RESTART_REQUIRED_KEYS
 
 
+def test_outbox_max_rows_default_is_zero_unlimited():
+    assert config.Settings().outbox_max_rows == 0
+
+
+def test_outbox_max_rows_hot_reload_in_place(monkeypatch):
+    settings_obj = config.settings
+    monkeypatch.setenv("EDGE_OUTBOX_MAX_ROWS", "5000")
+
+    config.settings.reload()
+
+    assert config.settings is settings_obj
+    assert config.settings.outbox_max_rows == 5000
+    assert "EDGE_OUTBOX_MAX_ROWS" not in config.RESTART_REQUIRED_KEYS
+
+
+@pytest.mark.parametrize("raw", ["-1", "-250000"])
+def test_outbox_max_rows_negative_env_becomes_zero_on_reload(monkeypatch, raw):
+    config.settings.outbox_max_rows = 100          # đang bật trần; conftest khôi phục sau test
+    monkeypatch.setenv("EDGE_OUTBOX_MAX_ROWS", raw)
+
+    config.settings.reload()
+
+    assert config.settings.outbox_max_rows == 0
+
+
+def test_outbox_max_rows_blank_unset_or_garbage_env_turns_cap_off_on_reload(monkeypatch):
+    """Regression (round 2): blank/unset/garbage used to KEEP the previous cap
+    (data kept being dropped until restart); now they mean 0 = unlimited."""
+    for step, raw in (("blank", ""), ("unset", None), ("garbage", "abc")):
+        config.settings.outbox_max_rows = 5000
+        if raw is None:
+            monkeypatch.delenv("EDGE_OUTBOX_MAX_ROWS", raising=False)
+        else:
+            monkeypatch.setenv("EDGE_OUTBOX_MAX_ROWS", raw)
+
+        config.settings.reload()
+
+        assert config.settings.outbox_max_rows == 0, step
+
+
+def test_outbox_max_rows_explicit_zero_turns_cap_off_on_reload(monkeypatch):
+    config.settings.outbox_max_rows = 100
+    monkeypatch.setenv("EDGE_OUTBOX_MAX_ROWS", "0")
+
+    config.settings.reload()
+
+    assert config.settings.outbox_max_rows == 0
+
+
+def test_setup_allowed_hosts_hot_reload_in_place(monkeypatch):
+    settings_obj = config.settings
+    monkeypatch.setenv("EDGE_SETUP_ALLOWED_HOSTS", "edge.example.com,10.0.0.0/8")
+
+    config.settings.reload()
+
+    assert config.settings is settings_obj
+    assert config.settings.setup_allowed_hosts == "edge.example.com,10.0.0.0/8"
+    assert "EDGE_SETUP_ALLOWED_HOSTS" not in config.RESTART_REQUIRED_KEYS
+
+
+def test_setup_allowed_hosts_removed_from_env_clears_on_reload():
+    config.settings.setup_allowed_hosts = "edge.example.com"
+
+    config.settings.reload()             # conftest đã xóa mọi EDGE_* khỏi môi trường
+
+    assert config.settings.setup_allowed_hosts == ""
+
+
+def test_setup_allowed_hosts_default_is_empty():
+    assert config.Settings().setup_allowed_hosts == ""
+
+
 def test_smt_key_removed_from_env_clears_on_reload(monkeypatch):
     config.settings.smt_key = "old-key"  # secret-allow: test fixture
     config.settings.smt_allow_http = True

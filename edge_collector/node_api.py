@@ -20,6 +20,7 @@ SAI). Nếu /hello cũng bị chặn cứng như các đường khác thì node 
 giờ học được khóa thật (bug đã gặp: 'sai X-API-Key' lặp vĩnh viễn trên chính
 /hello) — xem lịch sử sửa lỗi này trong DEV_STATUS/README.
 """
+import hmac
 import logging
 import time
 from typing import Optional
@@ -30,12 +31,21 @@ _logger = logging.getLogger("edge.node_api")
 router = APIRouter(prefix="/node/v1")
 
 
+def _key_matches(cached: str, supplied: Optional[str]) -> bool:
+    """So khóa node bằng hmac.compare_digest (hằng thời gian). Mã hóa sang
+    bytes để header không-ASCII không làm compare_digest ném TypeError (500)."""
+    if not isinstance(cached, str) or not isinstance(supplied, str):
+        return False
+    return hmac.compare_digest(cached.encode("utf-8", "surrogatepass"),
+                               supplied.encode("utf-8", "surrogatepass"))
+
+
 def _auth(request: Request, serial: Optional[str], api_key: Optional[str]):
     if not serial:
         return None, {"ok": False, "error": "thiếu header X-Device-Serial"}
     manager = request.app.state.manager
     cached = manager.cached_node_api_key(serial)
-    if cached and cached != api_key:
+    if cached and not _key_matches(cached, api_key):
         return None, {"ok": False, "error": "sai X-API-Key cho thiết bị %s" % serial}
     if not cached:
         _logger.info("node %s: edge chưa có api_key cho serial này (Odoo chưa tạo/chưa đồng bộ)",
@@ -55,7 +65,7 @@ async def node_hello(request: Request, x_device_serial: Optional[str] = Header(d
         return {"ok": False, "error": "thiếu header X-Device-Serial"}
     manager = request.app.state.manager
     cached = manager.cached_node_api_key(x_device_serial)
-    if cached and x_api_key and cached != x_api_key:
+    if cached and x_api_key and not _key_matches(cached, x_api_key):
         return {"ok": False, "error": "sai X-API-Key cho thiết bị %s" % x_device_serial}
     manager.touch_node(x_device_serial)
     return {

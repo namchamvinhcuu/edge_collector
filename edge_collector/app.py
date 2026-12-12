@@ -14,7 +14,7 @@ from .inbound_api import router as inbound_router
 from .node_api import router as node_router
 from .ops_api import router as ops_router
 from .scheduler import EdgeAgent
-from .settings_api import router as settings_router
+from .settings_api import _parse_allowed_hosts, router as settings_router
 
 # 20 MB x 5 bản lưu = 100 MB. Đo 19/09: edge_collector in cả payload của
 # TỪNG lần gửi measurements (hai dòng: gọi và phản hồi), ra 21 MB/ngày — với
@@ -75,6 +75,17 @@ async def lifespan(app: FastAPI):
     # cùng mở RotatingFileHandler trên 1 file (rollover của bên này làm fd
     # bên kia stale, mất log âm thầm) - xem python-reviewer 2026-09-17.
     _configure_logging()
+    if not settings.setup_token and not settings.setup_allowed_hosts.strip():
+        logging.getLogger("edge.setup").warning(
+            "EDGE_SETUP_TOKEN and EDGE_SETUP_ALLOWED_HOSTS are both empty: /setup and /ops "
+            "(including the Odoo API key) are open to anyone who can reach this port")
+    bad_hosts = _parse_allowed_hosts(settings.setup_allowed_hosts)[2]
+    if bad_hosts:
+        # Mục hỏng bị bỏ qua lúc chạy (danh sách chỉ HẸP hơn); nếu toàn bộ đều
+        # hỏng thì /setup chỉ vào được qua 127.0.0.1 - phải thấy trong log.
+        logging.getLogger("edge.setup").warning(
+            "EDGE_SETUP_ALLOWED_HOSTS has invalid entries that are ignored: %s",
+            ", ".join(repr(e) for e in bad_hosts[:5]))
     agent = EdgeAgent()
     app.state.agent = agent
     app.state.manager = agent.manager
@@ -105,6 +116,10 @@ def create_app() -> FastAPI:
             "ok": True,
             "config_rev": agent.manager.config_rev,
             "outbox": agent.store.outbox_count(),
+            # Chỉ số đếm/thời gian (không chứa nội dung lỗi) - công khai như phần còn lại.
+            "outbox_dropped": agent.store.outbox_dropped(),
+            "outbox_oldest_age_s": agent.store.outbox_oldest_age_s(),
+            "last_odoo_ok_ts": agent.odoo.last_ok_ts,
             "sources": agent.manager.status_rows(),
             # CHỈ số tổng hợp - "/healthz" công khai KHÔNG qua auth (xem
             # docstring ops_api.py), nên bỏ "by_serial"/"online" (định danh

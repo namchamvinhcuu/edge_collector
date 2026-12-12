@@ -38,10 +38,13 @@ chắn không ai khác gửi thẳng tới cổng này được, vì "*" sẽ tr
 X-Forwarded-Proto từ BẤT KỲ client nào, mở đường giả mạo Origin qua header).
 """
 import base64
+import functools
 import html
 import ipaddress
+import logging
 import math
 import hashlib
+import re
 import secrets
 import time
 from pathlib import Path
@@ -56,6 +59,7 @@ from . import inbound_api
 from .config import DOTENV_PATH, RESTART_REQUIRED_KEYS, reload_settings, settings
 
 router = APIRouter()
+_logger = logging.getLogger("edge.setup")
 
 _ENV_PATH = DOTENV_PATH
 
@@ -93,6 +97,11 @@ _FIELDS = [
     {"key": "EDGE_SMT_OUTBOX_LIMIT_MB", "label": "SMT outbox limit (MB)", "default": "2048",
      "hint": "When full, per-minute metrics/counters are dropped (and counted) before "
              "business events", "group": "network"},
+    {"key": "EDGE_OUTBOX_MAX_ROWS", "label": "Outbox row limit", "default": "0",
+     "hint": "0 = unlimited (default). A positive number caps the offline measurement "
+             "queue: when full the OLDEST rows are dropped (and counted in /healthz "
+             "outbox_dropped) - data loss on purpose, to protect the edge's disk",
+     "group": "network"},
     {"key": "EDGE_NAME", "label": "Display name", "default": "",
      "hint": "Name Odoo assigns the pcm.edge record on first self-registration",
      "group": "connection"},
@@ -119,6 +128,13 @@ _FIELDS = [
              "username) for every /setup page and API - strongly recommended if "
              "/setup is reached through a public domain/tunnel.",
      "group": "network", "input_type": "password"},
+    {"key": "EDGE_SETUP_ALLOWED_HOSTS", "label": "Setup allowed hosts", "default": "",
+     "hint": "Blank = off. Comma-separated hostnames / IPs / CIDRs accepted in the Host "
+             "header of /setup and /ops (e.g. edge.example.com,192.168.5.190). Any other "
+             "Host gets 421 before the token is even checked; the literals 127.0.0.0/8 "
+             "and ::1 are always allowed, but NOT the name localhost (list it if you "
+             "need it). Guards against DNS rebinding / misrouting, not an ACL.",
+     "group": "network"},
     {"key": "EDGE_HELLO_INTERVAL_S", "label": "Hello interval (s)", "default": "30",
      "hint": "Register / renew liveness with Odoo", "group": "timing"},
     {"key": "EDGE_HEARTBEAT_INTERVAL_S", "label": "Heartbeat interval (s)", "default": "30",
@@ -224,6 +240,7 @@ h1 { font-size: 1.5rem; font-weight: 700; margin: 0 0 4px; }
   background: var(--badge-bg); border-radius: 8px; padding: 8px 12px;
   font-size: 0.8rem; margin: 0 0 24px;
 }
+.notice.warn { color: var(--danger); background: var(--danger-bg); border: 1px solid var(--danger-border); }
 .banner {
   display: flex; gap: 10px; align-items: flex-start;
   border-radius: 10px; padding: 14px 16px; margin-bottom: 24px; font-size: 0.9rem;
@@ -529,6 +546,13 @@ def _validate(values: dict) -> Dict[str, List[str]]:
                 add(key, "Must be a positive integer")
         except ValueError:
             add(key, "Must be an integer")
+    raw_cap = values.get("EDGE_OUTBOX_MAX_ROWS", "")
+    if raw_cap.strip():       # trống = 0 = không giới hạn; 0 hợp lệ, số âm thì không
+        try:
+            if int(raw_cap) < 0:
+                add("EDGE_OUTBOX_MAX_ROWS", "Must be 0 (unlimited) or a positive integer")
+        except ValueError:
+            add("EDGE_OUTBOX_MAX_ROWS", "Must be an integer")
     for key in _FLOAT_FIELDS:
         raw = values.get(key, "")
         try:
@@ -540,6 +564,12 @@ def _validate(values: dict) -> Dict[str, List[str]]:
     port = values.get("EDGE_LISTEN_PORT", "")
     if port.isdigit() and not (1 <= int(port) <= 65535):
         add("EDGE_LISTEN_PORT", "Must be in the range 1-65535")
+    allowed_hosts = values.get("EDGE_SETUP_ALLOWED_HOSTS", "")
+    if allowed_hosts.strip():
+        bad = _parse_allowed_hosts(allowed_hosts)[2]
+        if bad:
+            add("EDGE_SETUP_ALLOWED_HOSTS",
+                "Not a hostname, IP or CIDR (no ports or paths): %s" % ", ".join(bad[:5]))
     fwd_ips = values.get("EDGE_FORWARDED_ALLOW_IPS", "")
     if fwd_ips and fwd_ips != "*":
         # uvicorn's _TrustedHosts KHÔNG bao giờ crash trên giá trị sai (rơi
@@ -635,6 +665,16 @@ def _render(values: dict, errors: "Dict[str, List[str]]" = None, saved: bool = F
             '<div>Saved and applied immediately. Fields marked <b>restart</b> still need '
             'edge_collector restarted to take effect.</div></div>'
         ) % _ICON_CHECK
+
+    if not settings.setup_token and not settings.setup_allowed_hosts.strip():
+        # D2(c): cả token lẫn allow-list đều rỗng = /setup (kể cả GET /setup/api_key
+        # trả key thật) mở cho BẤT KỲ ai chạm tới cổng này.
+        banner = (
+            '<p class="notice warn" role="note">%s <span>Anyone who can reach this port can '
+            'read and change these settings, including the Odoo API key. Set a '
+            '<b>Setup access token</b> and/or <b>Setup allowed hosts</b> below if this '
+            'edge is reachable beyond a trusted LAN.</span></p>' % _ICON_ALERT
+        ) + banner
 
     focus_script = (
         "<script>var s=document.getElementById('error-summary');if(s){s.focus();}</script>"
@@ -746,6 +786,121 @@ def _current_api_key_masked(request: Request) -> str:
     return _mask_api_key(key)
 
 
+_HOST_NAME_RE = re.compile(r"^[a-z0-9_]([a-z0-9_-]*[a-z0-9_])?(\.[a-z0-9_]([a-z0-9_-]*[a-z0-9_])?)*$")
+_BRACKET_HOST_RE = re.compile(r"^\[([0-9A-Fa-f:.]+)\](?::([0-9]{1,5}))?$")
+_PORT_RE = re.compile(r"^[0-9]{1,5}$")
+_HOST_DENIED_LOGGED = set()      # mỗi Host bị từ chối chỉ log 1 lần (chống spam log)
+_HOST_DENIED_LOGGED_MAX = 64
+_HOST_DENIED_LOG_WINDOW_S = 3600  # tập log-once xoay vòng mỗi giờ + khi danh sách đổi
+_host_denied_state = {"list": None, "reset_at": 0.0}
+
+
+def _parse_host_header(raw: "str | None"):
+    """Tách PHẦN HOST của header Host THÔ -> chuỗi chữ thường (hostname bỏ dấu
+    chấm cuối, hoặc IP chuẩn hoá), hoặc None nếu thiếu/sai dạng/không-ASCII.
+    Bỏ qua cổng. KHÔNG bao giờ ném exception (đầu vào do kẻ tấn công kiểm
+    soát)."""
+    if not raw or not raw.isascii():
+        return None
+    raw = raw.strip()
+    if not raw or len(raw) > 300:
+        return None
+    m = _BRACKET_HOST_RE.fullmatch(raw)
+    if m:
+        try:
+            ip = ipaddress.ip_address(m.group(1))
+        except ValueError:
+            return None
+        if ip.version != 6 or (m.group(2) and int(m.group(2)) > 65535):
+            return None
+        return str(ip)
+    if raw.count(":") > 1 or "[" in raw or "]" in raw:
+        return None                    # IPv6 trần/ngoặc lệch không hợp lệ trong Host
+    host, sep, port = raw.partition(":")
+    if sep and (not _PORT_RE.fullmatch(port) or int(port) > 65535):
+        return None
+    host = host.lower()
+    if host.endswith("."):
+        host = host[:-1]
+    if not host or len(host) > 253:
+        return None
+    try:
+        return str(ipaddress.ip_address(host))
+    except ValueError:
+        pass
+    return host if _HOST_NAME_RE.fullmatch(host) else None
+
+
+@functools.lru_cache(maxsize=16)
+def _parse_allowed_hosts(raw: str):
+    """EDGE_SETUP_ALLOWED_HOSTS -> (names: frozenset, networks: tuple, bad: tuple).
+    `bad` = các mục không hợp lệ (dùng cho _validate; lúc chạy chúng bị bỏ qua
+    nên một mục hỏng chỉ làm danh sách HẸP hơn, không bao giờ rộng hơn)."""
+    names, nets, bad = set(), [], []
+    for item in re.split(r"[,\s]+", raw or ""):
+        entry = item.strip()
+        if not entry:
+            continue
+        probe = entry[1:-1] if entry.startswith("[") and entry.endswith("]") else entry
+        try:
+            nets.append(ipaddress.ip_network(probe, strict=False))
+            continue
+        except ValueError:
+            pass
+        host = probe.lower()
+        if host.endswith("."):
+            host = host[:-1]
+        if ":" in host or "/" in host or not _HOST_NAME_RE.fullmatch(host) or len(host) > 253:
+            bad.append(entry)
+        else:
+            names.add(host)
+    return frozenset(names), tuple(nets), tuple(bad)
+
+
+def _host_allowed(host: "str | None", raw_list: str) -> bool:
+    """host đã qua _parse_host_header(). Loopback luôn được; danh sách rỗng =
+    tính năng TẮT (không dùng hàm này)."""
+    if host is None:
+        return False
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        names, _, _ = _parse_allowed_hosts(raw_list)
+        return host in names
+    if ip.is_loopback:
+        return True
+    _, nets, _ = _parse_allowed_hosts(raw_list)
+    return any(ip.version == n.version and ip in n for n in nets)
+
+
+def _check_host(request: Request) -> "Response | None":
+    """Allow-list header Host THÔ (421 Misdirected Request) - chạy TRƯỚC khi
+    đánh giá token, kể cả khi EDGE_SETUP_TOKEN rỗng. Chỉ active khi
+    EDGE_SETUP_ALLOWED_HOSTS không rỗng. KHÔNG đọc request.url hay
+    X-Forwarded-Host (kẻ tấn công kiểm soát được). Chống DNS-rebinding /
+    định tuyến nhầm, KHÔNG phải ACL."""
+    raw_list = settings.setup_allowed_hosts
+    if not raw_list.strip():
+        return None
+    hosts = request.headers.getlist("host")
+    raw = hosts[0] if len(hosts) == 1 else None
+    if _host_allowed(_parse_host_header(raw), raw_list):
+        return None
+    shown = repr((raw or "")[:100])
+    now = time.time()
+    if _host_denied_state["list"] != raw_list or now >= _host_denied_state["reset_at"]:
+        # Danh sách vừa đổi hoặc hết cửa sổ: log lại được - nhiễu từ scanner
+        # không được làm câm vĩnh viễn một lỗi cấu hình proxy thật.
+        _HOST_DENIED_LOGGED.clear()
+        _host_denied_state["list"] = raw_list
+        _host_denied_state["reset_at"] = now + _HOST_DENIED_LOG_WINDOW_S
+    if shown not in _HOST_DENIED_LOGGED and len(_HOST_DENIED_LOGGED) < _HOST_DENIED_LOGGED_MAX:
+        _HOST_DENIED_LOGGED.add(shown)
+        _logger.warning("setup/ops request rejected (421): Host %s is not in "
+                        "EDGE_SETUP_ALLOWED_HOSTS", shown)
+    return Response(status_code=421, content="Misdirected Request", media_type="text/plain")
+
+
 def _check_setup_auth(request: Request) -> "Response | None":
     """Gate HTTP Basic Auth cho TOÀN BỘ bề mặt /setup/* - CHỈ active khi Nam
     đã đặt EDGE_SETUP_TOKEN (mặc định rỗng = không gate, tương thích ngược
@@ -758,7 +913,12 @@ def _check_setup_auth(request: Request) -> "Response | None":
     (_is_same_origin) KHÔNG chặn được vector này (chủ động cho qua khi
     THIẾU header Origin - dùng 1 curl/script thường không gửi Origin) - xem
     python-reviewer 2026-09-17. secrets.compare_digest để tránh timing
-    attack độ dài token đúng."""
+    attack độ dài token đúng.
+
+    Trước token: allow-list Host (_check_host, 421) - cũng áp cho /ops*."""
+    wrong_host = _check_host(request)
+    if wrong_host is not None:
+        return wrong_host
     token = settings.setup_token
     if not token:
         return None
@@ -921,6 +1081,16 @@ async def setup_post(request: Request):
             status_code=409,
         )
     errors = _validate(values)
+    new_hosts = values.get("EDGE_SETUP_ALLOWED_HOSTS", "")
+    if new_hosts.strip() and "EDGE_SETUP_ALLOWED_HOSTS" not in errors:
+        # Save-time guard: không cho lưu danh sách khóa chính Host đang dùng để lưu.
+        hosts_hdr = request.headers.getlist("host")
+        saving_raw = hosts_hdr[0] if len(hosts_hdr) == 1 else None
+        if not _host_allowed(_parse_host_header(saving_raw), new_hosts):
+            errors["EDGE_SETUP_ALLOWED_HOSTS"] = [
+                "This list would lock out the Host you are using right now (%r) - add it "
+                "first (the literals 127.0.0.0/8 and ::1 are always allowed, the name "
+                "localhost is not)" % (saving_raw or "")[:100]]
     if errors:
         return HTMLResponse(
             _render(values, errors=errors, api_key_masked=_current_api_key_masked(request)),

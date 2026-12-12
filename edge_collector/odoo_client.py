@@ -30,6 +30,9 @@ class OdooClient:
         # giờ Odoo - giờ edge (giây), cập nhật mỗi lần pull_config. Dùng để
         # kiểm X-Edge-Ts của lệnh Odoo ký (inbound_api._downlink_auth_error).
         self.clock_offset_s = 0.0
+        # Thời điểm (epoch) lần gần nhất Main trả HTTP 2xx cho bất kỳ request
+        # nào; None = chưa lần nào. Chỉ để /healthz cho biết uplink có sống không.
+        self.last_ok_ts: Optional[float] = None
 
     @property
     def api_key(self) -> Optional[str]:
@@ -58,7 +61,11 @@ class OdooClient:
             r = await self._client.post(path, json=body, headers=self._headers())
         except httpx.HTTPError as e:
             _logger.info("main unreachable POST %s: %s", path, e)
-            return {"ok": False, "error": str(e)}
+            # "unreachable": lỗi tầng giao vận (không có HTTP response) - để vòng
+            # hello/config phân biệt với "HTTP 200 nhưng ok=false" (scheduler._is_transient_failure).
+            return {"ok": False, "error": str(e), "unreachable": True}
+        if r.is_success:
+            self.last_ok_ts = time.time()
         if on_response is not None:
             on_response(r)
         return self._parse(r)
@@ -86,7 +93,9 @@ class OdooClient:
             r = await self._client.get(path, params=params or {}, headers=self._headers())
         except httpx.HTTPError as e:
             _logger.info("main unreachable GET %s: %s", path, e)
-            return {"ok": False, "error": str(e)}
+            return {"ok": False, "error": str(e), "unreachable": True}
+        if r.is_success:
+            self.last_ok_ts = time.time()
         return self._parse(r)
 
     @staticmethod

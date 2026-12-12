@@ -25,6 +25,35 @@ _logger = logging.getLogger("edge.scheduler")
 
 HISTORY_RETENTION_DAYS = 14
 
+# Nhịp lùi của vòng hello/config khi Main lỗi TẠM THỜI (xem _next_delay). Trần
+# 120 s (gồm cả jitter) để pcm không hiện "offline" ở Odoo quá lâu sau sự cố.
+LOOP_BACKOFF_CAP_S = 120.0
+LOOP_BACKOFF_JITTER = 0.2
+LOOP_SLEEP_SLICE_S = 5.0
+
+
+def _is_transient_failure(res: dict) -> bool:
+    """Lỗi TẠM THỜI của Main: không tới được (tầng giao vận, OdooClient gắn
+    "unreachable"), 429 hoặc 5xx. 401/403/404... là lỗi cấu hình - lùi không
+    giúp được gì nên giữ nhịp thường; "HTTP 200 nhưng ok=false" cũng vậy."""
+    if res.get("ok"):
+        return False
+    if res.get("unreachable"):
+        return True
+    status = res.get("status_code")
+    return isinstance(status, int) and (status == 429 or status >= 500)
+
+
+def _next_delay(interval: float, fails: int, uniform=random.uniform) -> float:
+    """Thời gian ngủ sau `fails` lần lỗi tạm thời liên tiếp:
+    min(interval * 2**(fails-1) * jitter(0.8..1.2), cap), không bao giờ dưới
+    `interval` (nếu interval vốn > cap thì giữ interval)."""
+    if fails <= 0:
+        return float(interval)
+    base = interval * (2.0 ** min(fails - 1, 30))
+    jittered = base * (1.0 + uniform(-LOOP_BACKOFF_JITTER, LOOP_BACKOFF_JITTER))
+    return max(float(interval), min(jittered, LOOP_BACKOFF_CAP_S))
+
 
 class EdgeAgent:
     def __init__(self):
@@ -160,8 +189,33 @@ class EdgeAgent:
         await self.odoo.aclose()
 
     # ------------------------------------------------------------------
+    async def _loop_sleep(self, interval: float, fails: int, name: str) -> bool:
+        """Ngủ giữa 2 vòng hello/config. fails == 0: ngủ đúng `interval` như cũ.
+        fails > 0 (Main đang lỗi TẠM THỜI): lùi theo _next_delay(), ngủ từng lát
+        <= LOOP_SLEEP_SLICE_S và dừng sớm nếu settings.main_url đổi (người vận
+        hành vừa sửa URL trên /setup - không bắt chờ hết nhịp lùi). Trả True khi
+        main_url đổi (caller reset bộ đếm lỗi)."""
+        if fails <= 0:
+            await asyncio.sleep(interval)
+            return False
+        delay = _next_delay(interval, fails)
+        _logger.info("%s: Main lỗi tạm thời %d lần liên tiếp, thử lại sau %.0fs",
+                     name, fails, delay)
+        start_url = settings.main_url
+        remaining = delay
+        while remaining > 0:
+            step = min(remaining, LOOP_SLEEP_SLICE_S)
+            await asyncio.sleep(step)
+            remaining -= step
+            if settings.main_url != start_url:
+                _logger.info("%s: EDGE_MAIN_URL đổi, thử lại ngay", name)
+                return True
+        return False
+
     async def _hello_loop(self):
+        fails = 0
         while not self._stopping.is_set():
+            transient = False
             try:
                 res = await self.odoo.hello(
                     lag=self.store.outbox_count(),
@@ -170,16 +224,23 @@ class EdgeAgent:
                 )
                 if not res.get("ok"):
                     _logger.warning("hello thất bại: %s", res.get("error"))
+                    transient = _is_transient_failure(res)
                 await self.odoo.source_status(self.manager.status_rows(), self._mqtt_connected())
             except Exception:                                        # noqa: BLE001
                 _logger.exception("lỗi trong hello_loop")
-            await asyncio.sleep(settings.hello_interval_s)
+            fails = fails + 1 if transient else 0
+            if await self._loop_sleep(settings.hello_interval_s, fails, "hello"):
+                fails = 0
 
     async def _config_loop(self):
         applied_rev = -1
+        fails = 0
         while not self._stopping.is_set():
+            transient = False
             try:
                 res = await self.odoo.pull_config()
+                if not res.get("ok"):
+                    transient = _is_transient_failure(res)
                 if res.get("ok") and res.get("config"):
                     cfg = res["config"]
                     rev = cfg.get("config_version", 0)
@@ -194,7 +255,9 @@ class EdgeAgent:
                         _logger.info("đã áp dụng config_version=%s", rev)
             except Exception:                                        # noqa: BLE001
                 _logger.exception("lỗi trong config_loop")
-            await asyncio.sleep(settings.config_poll_interval_s)
+            fails = fails + 1 if transient else 0
+            if await self._loop_sleep(settings.config_poll_interval_s, fails, "config"):
+                fails = 0
 
     async def _flush_loop(self):
         """Gộp buffer -> outbox mỗi submit_interval_s (bid=boot_id cố định,
@@ -206,7 +269,8 @@ class EdgeAgent:
             batch, self._pending = self._pending, {}
             for serial, items in batch.items():
                 seq = self.store.next_seq(serial)
-                self.store.outbox_push(serial, self._boot_id, seq, {"items": items})
+                self.store.outbox_push(serial, self._boot_id, seq, {"items": items},
+                                       max_rows=settings.outbox_max_rows)
 
     # 21/09: một vòng CHỈ gửi một bản ghi rồi ngủ 0,2 s — tối đa ~2,2 bản/giây.
     # _flush_loop đẩy ra 1/submit_interval_s = 4 bản/giây. Sản xuất > tiêu thụ

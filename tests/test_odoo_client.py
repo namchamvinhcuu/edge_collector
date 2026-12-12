@@ -9,9 +9,13 @@ Xem python-reviewer 2026-09-24 + fix ở _parse() (nhánh
 `if not isinstance(body, dict): body = {"raw": body}` ngay sau khi parse
 JSON, trước cả 2 nhánh is_success/not is_success).
 """
+import time
+
 import httpx
+import pytest
 
 from edge_collector.odoo_client import OdooClient
+from edge_collector.store import Store
 
 
 def test_parse_error_body_list_wrapped_no_raise_regression():
@@ -141,3 +145,160 @@ def test_parse_500_has_status_code_but_no_retry_after_field():
 
     assert result["status_code"] == 500
     assert "retry_after" not in result
+
+
+# ----------------------------------------------------------------------
+# last_ok_ts (acm-edge-upgrade step 3): thời điểm lần HTTP 2xx gần nhất,
+# chỉ set ở _post và _get; /healthz hiển thị làm last_odoo_ok_ts.
+# ----------------------------------------------------------------------
+
+@pytest.fixture
+def anyio_backend():
+    return "asyncio"
+
+
+def _client_with(tmp_path, handler):
+    c = OdooClient(Store(tmp_path / "t.db"))
+    c._client = httpx.AsyncClient(base_url="http://odoo.test",
+                                  transport=httpx.MockTransport(handler))
+    return c
+
+
+def test_last_ok_ts_is_none_on_a_fresh_client(tmp_path):
+    c = OdooClient(Store(tmp_path / "t.db"))
+
+    assert c.last_ok_ts is None
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("status", [200, 201, 204])
+@pytest.mark.parametrize("verb", ["post", "get"])
+async def test_last_ok_ts_set_on_2xx_by_both_post_and_get(tmp_path, verb, status):
+    c = _client_with(tmp_path, lambda req: httpx.Response(status, json={"ok": True}))
+    before = time.time()
+
+    if verb == "post":
+        await c._post("/pcm/api/v1/x", {"a": 1})
+    else:
+        await c._get("/pcm/api/v1/x")
+
+    assert c.last_ok_ts is not None
+    assert before <= c.last_ok_ts <= time.time()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("status", [500, 503, 401, 403, 404, 429, 302])
+@pytest.mark.parametrize("verb", ["post", "get"])
+async def test_last_ok_ts_not_set_on_non_2xx(tmp_path, verb, status):
+    c = _client_with(tmp_path, lambda req: httpx.Response(status, json={"ok": False}))
+
+    if verb == "post":
+        res = await c._post("/pcm/api/v1/x", {})
+    else:
+        res = await c._get("/pcm/api/v1/x")
+
+    assert res["ok"] is False
+    assert c.last_ok_ts is None
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("verb", ["post", "get"])
+async def test_last_ok_ts_not_set_on_connection_error(tmp_path, verb):
+    def boom(request):
+        raise httpx.ConnectError("no route to main", request=request)
+
+    c = _client_with(tmp_path, boom)
+
+    res = await (c._post("/x", {}) if verb == "post" else c._get("/x"))
+
+    assert res["ok"] is False
+    assert c.last_ok_ts is None
+
+
+@pytest.mark.anyio
+async def test_last_ok_ts_keeps_last_success_after_later_failures(tmp_path):
+    state = {"status": 200}
+    c = _client_with(tmp_path, lambda req: httpx.Response(state["status"], json={"ok": True}))
+    await c._get("/x")
+    first = c.last_ok_ts
+    assert first is not None
+
+    state["status"] = 500
+    await c._post("/x", {})
+    await c._get("/x")
+
+    assert c.last_ok_ts == first                      # không bị xoá / ghi đè khi lỗi
+
+
+@pytest.mark.anyio
+async def test_last_ok_ts_set_through_public_api_hello(tmp_path):
+    c = _client_with(tmp_path, lambda req: httpx.Response(200, json={"ok": True}))
+
+    await c.hello(lag=0, forward_state="ok", mqtt_connected=False)
+
+    assert c.last_ok_ts is not None
+
+
+# ----------------------------------------------------------------------
+# "unreachable" (acm-edge-upgrade step 4): marker cộng thêm trên dict lỗi
+# giao vận của _post/_get để scheduler phân biệt "Main không tới được" với
+# "HTTP 200 nhưng ok=false" / lỗi HTTP (scheduler._is_transient_failure).
+# ----------------------------------------------------------------------
+
+def _raise(exc_factory):
+    def handler(request):
+        raise exc_factory(request)
+    return handler
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("verb", ["post", "get"])
+@pytest.mark.parametrize("exc_factory", [
+    lambda req: httpx.ConnectError("no route to main", request=req),
+    lambda req: httpx.ConnectTimeout("timed out", request=req),
+    lambda req: httpx.ReadTimeout("read timed out", request=req),
+    lambda req: httpx.RemoteProtocolError("server disconnected", request=req),
+])
+async def test_transport_error_dict_carries_unreachable_marker(tmp_path, verb, exc_factory):
+    c = _client_with(tmp_path, _raise(exc_factory))
+
+    res = await (c._post("/x", {}) if verb == "post" else c._get("/x"))
+
+    assert res["ok"] is False
+    assert res["unreachable"] is True
+    assert isinstance(res["error"], str) and res["error"]
+    assert "status_code" not in res
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("verb", ["post", "get"])
+@pytest.mark.parametrize("status", [500, 502, 503, 429, 401, 403, 404, 400])
+async def test_http_error_responses_do_not_carry_unreachable(tmp_path, verb, status):
+    c = _client_with(tmp_path, lambda req: httpx.Response(status, json={"error": "x"}))
+
+    res = await (c._post("/x", {}) if verb == "post" else c._get("/x"))
+
+    assert res["ok"] is False
+    assert res["status_code"] == status
+    assert "unreachable" not in res
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("verb", ["post", "get"])
+@pytest.mark.parametrize("body", [{"ok": False, "error": "bad code"}, {"ok": True}])
+async def test_http_200_bodies_do_not_carry_unreachable(tmp_path, verb, body):
+    c = _client_with(tmp_path, lambda req: httpx.Response(200, json=body))
+
+    res = await (c._post("/x", {}) if verb == "post" else c._get("/x"))
+
+    assert "unreachable" not in res
+
+
+@pytest.mark.anyio
+async def test_unreachable_marker_flows_through_public_hello_and_pull_config(tmp_path):
+    c = _client_with(tmp_path, _raise(lambda req: httpx.ConnectError("down", request=req)))
+
+    hello = await c.hello(lag=0, forward_state="ok", mqtt_connected=False)
+    config = await c.pull_config()
+
+    assert hello["unreachable"] is True and config["unreachable"] is True

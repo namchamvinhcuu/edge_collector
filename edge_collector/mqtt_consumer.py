@@ -577,7 +577,9 @@ def _verify_sig(api_key: str, data: dict) -> bool:
     if not isinstance(sig, str):
         return False
     rest = {k: v for k, v in data.items() if k != "sig"}
-    return hmac.compare_digest(sig, _sign(api_key, rest))
+    # bytes: compare_digest(str, str) ném TypeError với ký tự không-ASCII
+    return hmac.compare_digest(sig.encode("utf-8", "surrogatepass"),
+                               _sign(api_key, rest).encode("ascii"))
 
 
 def _split_url(url: str):

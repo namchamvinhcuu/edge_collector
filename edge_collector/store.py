@@ -63,6 +63,13 @@ CREATE TABLE IF NOT EXISTS smt_quarantine (
 # bộ đếm cho cả edge, không theo serial).
 _SMT_SEQ_KEY = "smt:events"
 
+# Số dòng outbox bị bỏ vì vượt EDGE_OUTBOX_MAX_ROWS (cộng dồn, bền qua restart).
+_OUTBOX_DROPPED_KEY = "outbox_dropped"
+# Mỗi lần push bỏ tối đa chừng này dòng cũ nhất: giữ _lock ngắn khi người vận
+# hành hạ trần xuống thấp trên một backlog lớn (các push sau tiếp tục bỏ cho
+# tới khi hội tụ về trần).
+OUTBOX_DROP_CHUNK = 5000
+
 
 class Store:
     def __init__(self, path: Path):
@@ -74,6 +81,16 @@ class Store:
         # bảng mỗi lần hỏi tốn ~0,5s ở 2 triệu dòng và chặn event loop.
         self._smt_count, self._smt_bytes = self._cx.execute(
             "SELECT COUNT(*), COALESCE(SUM(bytes), 0) FROM smt_outbox").fetchone()
+        # Tương tự cho outbox đo lường: đếm trong RAM (outbox_count() được gọi
+        # từ heartbeat/healthz/ops) + số dòng đã BỎ vì vượt EDGE_OUTBOX_MAX_ROWS
+        # (lưu bền trong kv, đọc 1 lần ở đây; ghi bằng SQL thô dưới _lock).
+        self._outbox_count = self._cx.execute("SELECT COUNT(*) FROM outbox").fetchone()[0]
+        row = self._cx.execute(
+            "SELECT value FROM kv WHERE key=?", (_OUTBOX_DROPPED_KEY,)).fetchone()
+        try:
+            self._outbox_dropped = max(int(json.loads(row[0])), 0) if row else 0
+        except (TypeError, ValueError, OverflowError):   # kv hỏng tay: Infinity/1e400
+            self._outbox_dropped = 0
 
     # ------------------------------------------------------------------
     # kv — api_key, config_rev đã áp dụng, boot_id, config cache...
@@ -117,14 +134,50 @@ class Store:
     # ------------------------------------------------------------------
     # outbox — durable trước khi thử gửi, xoá sau khi Main ACK.
     # ------------------------------------------------------------------
-    def outbox_push(self, serial: str, bid: str, seq: int, payload: dict) -> int:
+    def outbox_push(self, serial: str, bid: str, seq: int, payload: dict,
+                    max_rows: int = 0) -> int:
+        """max_rows > 0: giữ outbox <= max_rows bằng cách bỏ dòng CŨ NHẤT (toàn
+        cục, theo id) trong CÙNG transaction với INSERT; 0 = không giới hạn
+        (mặc định, hành vi cũ). Dòng vừa chèn không bao giờ bị bỏ."""
         with self._lock:
-            cur = self._cx.execute(
-                "INSERT INTO outbox(serial, bid, seq, payload, created_at) VALUES(?,?,?,?,?)",
-                (serial, bid, seq, json.dumps(payload), time.time()),
-            )
-            self._cx.commit()
-            return cur.lastrowid
+            try:
+                cur = self._cx.execute(
+                    "INSERT INTO outbox(serial, bid, seq, payload, created_at) VALUES(?,?,?,?,?)",
+                    (serial, bid, seq, json.dumps(payload), time.time()),
+                )
+                row_id = cur.lastrowid
+                dropped = 0
+                excess = self._outbox_count + 1 - max_rows if max_rows > 0 else 0
+                if excess > 0:
+                    d = self._cx.execute(
+                        "DELETE FROM outbox WHERE id IN "
+                        "(SELECT id FROM outbox WHERE id<>? ORDER BY id ASC LIMIT ?)",
+                        (row_id, min(excess, OUTBOX_DROP_CHUNK)))
+                    dropped = max(d.rowcount, 0)
+                    if dropped:
+                        # SQL thô: kv_set() lấy lại _lock (không reentrant) -> deadlock.
+                        self._cx.execute(
+                            "INSERT INTO kv(key, value) VALUES(?,?) "
+                            "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                            (_OUTBOX_DROPPED_KEY, str(self._outbox_dropped + dropped)))
+                self._cx.commit()
+            except Exception:
+                self._cx.rollback()
+                raise
+            self._outbox_count += 1 - dropped
+            self._outbox_dropped += dropped
+            return row_id
+
+    def outbox_dropped(self) -> int:
+        """Tổng số dòng đã bỏ vì trần EDGE_OUTBOX_MAX_ROWS (bền qua restart)."""
+        return self._outbox_dropped
+
+    def outbox_oldest_age_s(self) -> Optional[float]:
+        """Tuổi (giây) của dòng outbox cũ nhất; None nếu outbox rỗng."""
+        with self._lock:
+            row = self._cx.execute(
+                "SELECT created_at FROM outbox ORDER BY id ASC LIMIT 1").fetchone()
+        return max(time.time() - row[0], 0.0) if row else None
 
     def outbox_oldest(self, serial: str) -> Optional[dict]:
         with self._lock:
@@ -143,12 +196,15 @@ class Store:
 
     def outbox_delete(self, row_id: int) -> None:
         with self._lock:
-            self._cx.execute("DELETE FROM outbox WHERE id=?", (row_id,))
+            cur = self._cx.execute("DELETE FROM outbox WHERE id=?", (row_id,))
             self._cx.commit()
+            # Chỉ trừ khi thực sự xoá 1 dòng: dòng đã bị trần bỏ trước đó thì
+            # rowcount=0, không được trừ lần nữa.
+            if cur.rowcount == 1:
+                self._outbox_count -= 1
 
     def outbox_count(self) -> int:
-        with self._lock:
-            return self._cx.execute("SELECT COUNT(*) FROM outbox").fetchone()[0]
+        return self._outbox_count
 
     # ------------------------------------------------------------------
     # smt_outbox — sự kiện SMT chờ gửi /smt/api/v1/events (smt_uplink.py).

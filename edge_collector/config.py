@@ -58,6 +58,11 @@ class Settings:
     # của python-reviewer 2026-09-17: GET /setup/api_key trả RAW credential
     # (không phải dữ liệu đo như /setup/activity) qua domain có thể public.
     setup_token: str = os.environ.get("EDGE_SETUP_TOKEN", "")
+    # Allow-list hostname/IP/CIDR (cách nhau dấu phẩy) cho header Host của
+    # /setup* và /ops* (settings_api._check_host). RỖNG = tắt (mặc định, hành
+    # vi cũ). Chống DNS-rebinding/định tuyến nhầm, KHÔNG phải ACL. Đọc lại mỗi
+    # request -> hot-reload (reload() bên dưới).
+    setup_allowed_hosts: str = os.environ.get("EDGE_SETUP_ALLOWED_HOSTS", "")
     # Prefix topic Odoo được phép publish qua /api/publish, cách nhau dấu
     # phẩy. RỖNG = TẮT endpoint (fail-closed): người quản trị site mở từng
     # prefix, workflow Odoo không tự mở rộng được. Đọc mỗi request -> hot-reload.
@@ -75,6 +80,11 @@ class Settings:
     # chối - /config không chống replay và phản hồi không được ký.
     smt_allow_http: bool = _bool("EDGE_SMT_ALLOW_HTTP", False)
     smt_outbox_limit_mb: int = _int("EDGE_SMT_OUTBOX_LIMIT_MB", 2048)
+    # Trần số dòng outbox ĐO LƯỜNG (pcm); 0 = không giới hạn (mặc định, hành vi
+    # cũ). Vượt trần thì bỏ dòng CŨ NHẤT và đếm vào outbox_dropped - MẤT DỮ LIỆU
+    # có chủ đích, chỉ bật khi đĩa edge quan trọng hơn lịch sử offline. Đọc mỗi
+    # lần flush -> hot-reload.
+    outbox_max_rows: int = max(_int("EDGE_OUTBOX_MAX_ROWS", 0), 0)
 
     state_dir: Path = field(default_factory=lambda: Path(os.environ.get("EDGE_STATE_DIR", "./var")))
 
@@ -159,10 +169,14 @@ class Settings:
             os.environ.get("EDGE_SUBMIT_INTERVAL_S", str(self.submit_interval_s)))
         self.config_debounce_s = _int("EDGE_CONFIG_DEBOUNCE_S", self.config_debounce_s)
         self.setup_token = os.environ.get("EDGE_SETUP_TOKEN", "")
+        self.setup_allowed_hosts = os.environ.get("EDGE_SETUP_ALLOWED_HOSTS", "")
         self.publish_topic_allow = os.environ.get("EDGE_PUBLISH_TOPIC_ALLOW", "")
         self.smt_key = os.environ.get("EDGE_SMT_KEY", "")
         self.smt_allow_http = _bool("EDGE_SMT_ALLOW_HTTP", False)
         self.smt_outbox_limit_mb = _int("EDGE_SMT_OUTBOX_LIMIT_MB", self.smt_outbox_limit_mb)
+        # Mặc định 0 (KHÔNG phải giá trị cũ): ô trống/xoá khỏi .env = "không giới
+        # hạn" phải có hiệu lực ngay, nếu không trần cũ vẫn âm thầm bỏ dữ liệu.
+        self.outbox_max_rows = max(_int("EDGE_OUTBOX_MAX_ROWS", 0), 0)
 
 
 settings = Settings()

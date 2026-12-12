@@ -1120,3 +1120,81 @@ def test_healthz_pcm_profile_smt_is_null(tmp_path, monkeypatch):
     resp = _healthz(agent)
 
     assert resp.status_code == 200 and resp.json()["smt"] is None
+
+
+# ----------------------------------------------------------------------
+# /healthz - khóa MỚI của acm-edge-upgrade step 3 (additive: khóa cũ giữ nguyên)
+# ----------------------------------------------------------------------
+
+_HEALTHZ_OLD_KEYS = {"ok": bool, "config_rev": int, "outbox": int, "sources": list,
+                     "mqtt_consumer": dict, "smt": (dict, type(None))}
+_HEALTHZ_NEW_KEYS = {"outbox_dropped", "outbox_oldest_age_s", "last_odoo_ok_ts"}
+_MQTT_CONSUMER_KEYS = {"connected", "messages", "items", "forwarded", "bad", "last_ts",
+                       "cmd_sent", "cmd_acked", "ts_dropped"}
+
+
+def test_healthz_keeps_every_old_key_with_same_type_and_adds_three_new(tmp_path, monkeypatch):
+    agent, _, _ = _make_agent(tmp_path, "pcm", monkeypatch)
+
+    body = _healthz(agent).json()
+
+    assert set(body) == set(_HEALTHZ_OLD_KEYS) | _HEALTHZ_NEW_KEYS
+    for key, typ in _HEALTHZ_OLD_KEYS.items():
+        assert isinstance(body[key], typ), key
+    assert body["ok"] is True
+    assert set(body["mqtt_consumer"]) == _MQTT_CONSUMER_KEYS
+    assert body["outbox"] == 0 and body["outbox_dropped"] == 0
+    assert body["outbox_oldest_age_s"] is None
+    assert body["last_odoo_ok_ts"] is None            # chưa từng nói chuyện với Odoo
+
+
+def test_healthz_new_keys_reflect_capped_outbox_and_last_odoo_ok(tmp_path, monkeypatch):
+    agent, _, _ = _make_agent(tmp_path, "pcm", monkeypatch)
+    for seq in range(5):
+        agent.store.outbox_push("S1", "boot", seq, {"i": seq}, max_rows=2)
+    agent.odoo.last_ok_ts = 1234.5
+
+    body = _healthz(agent).json()
+
+    assert body["outbox"] == 2
+    assert body["outbox_dropped"] == 3
+    assert isinstance(body["outbox_oldest_age_s"], float) and 0.0 <= body["outbox_oldest_age_s"] < 10.0
+    assert body["last_odoo_ok_ts"] == 1234.5
+
+
+def test_healthz_last_odoo_ok_ts_null_for_smt_profile_agent(tmp_path, monkeypatch):
+    agent, _, _ = _make_agent(tmp_path, "smt", monkeypatch)
+
+    body = _healthz(agent).json()
+
+    assert body["last_odoo_ok_ts"] is None
+    assert body["outbox_dropped"] == 0 and body["outbox_oldest_age_s"] is None
+    assert isinstance(body["smt"], dict)
+
+
+def test_healthz_exposes_no_odoo_error_text_after_failed_and_successful_calls(tmp_path, monkeypatch):
+    agent, _, _ = _make_agent(tmp_path, "pcm", monkeypatch)
+    state = {"reply": lambda: httpx.Response(500, json={"ok": False,
+                                                        "error": "ODOO-SECRET-ERROR-TEXT-500"})}
+    agent.odoo._client = httpx.AsyncClient(
+        base_url=settings.main_url,
+        transport=httpx.MockTransport(lambda request: state["reply"]()))
+
+    asyncio.run(agent.odoo._post("/pcm/api/v1/edge/hello", {}))          # 500
+    failed = _healthz(agent)
+    assert failed.json()["last_odoo_ok_ts"] is None
+    assert "ODOO-SECRET-ERROR-TEXT-500" not in failed.text
+
+    def _refuse():
+        raise httpx.ConnectError("CONNECT-ERROR-DETAIL-10.9.8.7")
+    state["reply"] = _refuse
+    asyncio.run(agent.odoo._get("/pcm/api/v1/edge/config"))               # mất kết nối
+    refused = _healthz(agent)
+    assert refused.json()["last_odoo_ok_ts"] is None
+    assert "CONNECT-ERROR-DETAIL" not in refused.text and "10.9.8.7" not in refused.text
+
+    state["reply"] = lambda: httpx.Response(200, json={"ok": True, "note": "ODOO-BODY-200"})
+    asyncio.run(agent.odoo._post("/pcm/api/v1/edge/hello", {}))           # 2xx
+    good = _healthz(agent)
+    assert isinstance(good.json()["last_odoo_ok_ts"], float)
+    assert "ODOO-BODY-200" not in good.text and "ODOO-SECRET-ERROR-TEXT-500" not in good.text

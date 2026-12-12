@@ -357,6 +357,51 @@ def test_verify_sig_rejects_non_string_sig():
     assert _verify_sig("secret123", {"ch": "temp", "sig": 12345}) is False
 
 
+# --- _verify_sig so sánh trên BYTES (plan acm-edge-upgrade bước 1) --------
+# hmac.compare_digest(str, str) ném TypeError khi str chứa ký tự không-ASCII;
+# sig đến từ MQTT (node ngoài) nên không được để nó ném.
+
+
+@pytest.mark.parametrize("bad_sig", [
+    "é" * 64,                 # không-ASCII, cùng độ dài sig thật
+    "中文",           # CJK
+    "\ud800",                 # lone surrogate (json.loads "\\ud800" tạo ra)
+    "ab\ud800cd",
+    "",
+], ids=["latin", "cjk", "lone-surrogate", "embedded-surrogate", "empty"])
+def test_verify_sig_returns_false_without_raising_for_non_ascii_sig(bad_sig):
+    assert _verify_sig("secret123", {"ch": "temp", "v": 1, "sig": bad_sig}) is False
+
+
+@pytest.mark.parametrize("bad_sig", [None, 12345, 1.5, ["a"], {"a": 1}, b"abc", True])
+def test_verify_sig_returns_false_without_raising_for_non_str_sig(bad_sig):
+    assert _verify_sig("secret123", {"ch": "temp", "sig": bad_sig}) is False
+
+
+def test_verify_sig_accepts_correct_sig_computed_by_sign():
+    payload = {"ch": "temp", "v": 21.5}
+    sig = _sign("secret123", payload)
+
+    assert _verify_sig("secret123", dict(payload, sig=sig)) is True
+
+
+def test_verify_sig_calls_compare_digest_with_bytes_arguments(monkeypatch):
+    calls = []
+    real = mqtt_consumer.hmac.compare_digest
+
+    def spy(a, b):
+        calls.append((a, b))
+        return real(a, b)
+
+    monkeypatch.setattr(mqtt_consumer.hmac, "compare_digest", spy)
+    payload = {"ch": "temp", "v": 21.5}
+
+    _verify_sig("secret123", dict(payload, sig=_sign("secret123", payload)))
+
+    assert len(calls) == 1
+    assert isinstance(calls[0][0], bytes) and isinstance(calls[0][1], bytes)
+
+
 # --- MqttConsumer._handle() + xác minh HMAC (tích hợp qua object giả) ---
 
 
@@ -473,6 +518,35 @@ def test_handle_cmdack_with_invalid_sig_is_rejected_and_not_acked():
 
     assert consumer.stats["sig_rejected"] == 1
     assert consumer._agent.manager.acked == []
+
+
+@pytest.mark.parametrize("raw_sig", [
+    '"\\u00e9\\u00e9\\u00e9"',   # JSON escape -> "ééé"
+    '"\\ud800"',                  # JSON escape -> lone surrogate
+    '"é"',                        # UTF-8 thô trong payload
+], ids=["escaped-latin", "lone-surrogate", "raw-utf8"])
+def test_handle_cmdack_with_non_ascii_sig_is_rejected_without_raising(raw_sig):
+    """Node độc hại gửi sig không-ASCII: _handle() không được ném (trước đây
+    compare_digest(str, str) ném TypeError), phải đếm sig_rejected."""
+    consumer = MqttConsumer(_FakeAgent(api_key="secret123"))  # secret-allow: test fixture, không phải credential thật
+    raw = ('{"id": 5, "ok": true, "sig": %s}' % raw_sig).encode("utf-8")
+
+    consumer._handle("fms/NODE1/cmdack", raw)
+
+    assert consumer.stats["sig_rejected"] == 1
+    assert consumer._agent.manager.acked == []
+
+
+def test_handle_measurement_with_non_ascii_sig_is_rejected_without_raising(monkeypatch):
+    monkeypatch.setattr(config.settings, "mqtt_consumer_forward", True)
+    consumer = MqttConsumer(_FakeAgent(api_key="secret123"))  # secret-allow: test fixture, không phải credential thật
+    body = {"items": [{"ch": "temp", "v": 21.5}], "sig": "é" * 64}
+
+    consumer._handle("fms/NODE1/meas", json.dumps(body).encode())
+
+    assert consumer.stats["sig_rejected"] == 1
+    assert consumer._agent.readings == []
+    assert consumer._agent.manager.touched == []
 
 
 # --- MqttConsumer.publish_command() -------------------------------------

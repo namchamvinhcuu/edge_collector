@@ -65,6 +65,8 @@ def _valid_form():
         "EDGE_SUBMIT_INTERVAL_S": "2",
         "EDGE_CONFIG_DEBOUNCE_S": "10",
         "EDGE_SMT_OUTBOX_LIMIT_MB": "2048",
+        "EDGE_OUTBOX_MAX_ROWS": "0",
+        "EDGE_SETUP_ALLOWED_HOSTS": "",
     }
 
 
@@ -988,6 +990,77 @@ def test_validate_rejects_non_numeric_smt_outbox_limit(client):
 
     assert resp.status_code == 400
     assert 'id="EDGE_SMT_OUTBOX_LIMIT_MB-error"' in resp.text
+
+
+# ----------------------------------------------------------------------
+# EDGE_OUTBOX_MAX_ROWS (acm-edge-upgrade step 3): 0 / trống = không giới hạn
+# ----------------------------------------------------------------------
+
+def _outbox_form(value):
+    form = _valid_form()
+    form["EDGE_OUTBOX_MAX_ROWS"] = value
+    return form
+
+
+def test_setup_get_renders_outbox_max_rows_field_with_default_zero(client):
+    resp = client.get("/setup")
+
+    assert resp.status_code == 200
+    assert re.search(r'id="EDGE_OUTBOX_MAX_ROWS" name="EDGE_OUTBOX_MAX_ROWS" value="0"', resp.text)
+
+
+@pytest.mark.parametrize("value", ["0", "", "   "])
+def test_outbox_max_rows_zero_and_blank_are_accepted(client, tmp_path, value):
+    resp = client.post("/setup", data=_outbox_form(value))
+
+    assert resp.status_code == 200
+    assert "Saved" in resp.text
+    assert (tmp_path / ".env").exists()
+
+
+@pytest.mark.parametrize("value", ["-1", "abc", "1.5", "10k", "-0.5"])
+def test_outbox_max_rows_negative_or_non_integer_rejected_without_write(client, tmp_path, value):
+    config.settings.outbox_max_rows = 7              # conftest khôi phục sau test
+
+    resp = client.post("/setup", data=_outbox_form(value))
+
+    assert resp.status_code == 400
+    assert 'id="EDGE_OUTBOX_MAX_ROWS-error"' in resp.text
+    assert not (tmp_path / ".env").exists()          # không ghi gì xuống đĩa
+    assert config.settings.outbox_max_rows == 7      # không áp dụng
+
+
+def test_outbox_max_rows_positive_is_saved_and_hot_applied(client, tmp_path):
+    resp = client.post("/setup", data=_outbox_form("5000"))
+
+    assert resp.status_code == 200
+    assert "EDGE_OUTBOX_MAX_ROWS=5000" in (tmp_path / ".env").read_text()
+    assert config.settings.outbox_max_rows == 5000    # hot-reload, không cần restart
+    assert "EDGE_OUTBOX_MAX_ROWS" not in config.RESTART_REQUIRED_KEYS
+
+
+@pytest.mark.parametrize("blank", ["", "   "])
+def test_outbox_max_rows_blank_turns_a_running_cap_off(client, tmp_path, blank):
+    """Regression (round 2): a blank field used to leave the old cap active
+    on the live settings object until restart."""
+    assert client.post("/setup", data=_outbox_form("5000")).status_code == 200
+    assert config.settings.outbox_max_rows == 5000
+
+    resp = client.post("/setup", data=_outbox_form(blank))
+
+    assert resp.status_code == 200
+    assert config.settings.outbox_max_rows == 0
+    assert "EDGE_OUTBOX_MAX_ROWS=5000" not in (tmp_path / ".env").read_text()
+
+
+def test_outbox_max_rows_explicit_zero_turns_a_running_cap_off(client):
+    assert client.post("/setup", data=_outbox_form("5000")).status_code == 200
+    assert config.settings.outbox_max_rows == 5000
+
+    resp = client.post("/setup", data=_outbox_form("0"))
+
+    assert resp.status_code == 200
+    assert config.settings.outbox_max_rows == 0
 
 
 def test_setup_get_renders_smt_key_as_password_and_profile_restart_badge(client):
