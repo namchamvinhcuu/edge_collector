@@ -31,6 +31,15 @@ LOOP_BACKOFF_CAP_S = 120.0
 LOOP_BACKOFF_JITTER = 0.2
 LOOP_SLEEP_SLICE_S = 5.0
 
+# _flush_loop: khi ghi outbox lỗi (đĩa đầy, IOERR...) item được trả lại đầu
+# _pending để thử lại nhịp sau. Trần số item giữ lại cho MỖI serial (quá thì bỏ
+# item CŨ nhất, có log) để lỗi kéo dài không làm RAM phình mãi; log lỗi chỉ in
+# tối đa 1 lần / FLUSH_ERR_LOG_INTERVAL_S để không ngập log mỗi nhịp.
+FLUSH_REQUEUE_MAX_ITEMS = 20000
+# Số item tối đa trong MỘT dòng outbox (một request /measurements) khi flush.
+FLUSH_CHUNK_ITEMS = 500
+FLUSH_ERR_LOG_INTERVAL_S = 60.0
+
 
 def _is_transient_failure(res: dict) -> bool:
     """Lỗi TẠM THỜI của Main: không tới được (tầng giao vận, OdooClient gắn
@@ -86,6 +95,8 @@ class EdgeAgent:
         # và _drain_serial() bên dưới.
         self._backoff_until: dict = {}   # serial -> time.monotonic() được phép gửi lại
         self._backoff_delay: dict = {}   # serial -> delay hiện tại (s), tăng dần
+        self._flush_err_logged_at = None  # time.monotonic() của lần log lỗi flush gần nhất
+        self._flush_dropped = 0           # item bị bỏ vì vượt FLUSH_REQUEUE_MAX_ITEMS
         # Profile smt (Odoo không có pcm_base): thay toàn bộ các vòng /pcm/api/v1/*
         # bằng đường gửi sự kiện SMT - xem smt_uplink.py.
         if settings.uplink_profile not in ("pcm", "smt"):
@@ -268,9 +279,41 @@ class EdgeAgent:
                 continue
             batch, self._pending = self._pending, {}
             for serial, items in batch.items():
-                seq = self.store.next_seq(serial)
-                self.store.outbox_push(serial, self._boot_id, seq, {"items": items},
-                                       max_rows=settings.outbox_max_rows)
+                # Ghi theo mẻ <= FLUSH_CHUNK_ITEMS: sau một đợt lỗi dài _pending có
+                # thể dồn tới FLUSH_REQUEUE_MAX_ITEMS item - gộp hết vào MỘT dòng
+                # outbox sẽ thành một request khổng lồ tới Odoo (có thể bị proxy/
+                # Odoo từ chối vĩnh viễn và chặn đầu hàng đợi của serial đó).
+                for start in range(0, len(items), FLUSH_CHUNK_ITEMS):
+                    chunk = items[start:start + FLUSH_CHUNK_ITEMS]
+                    try:
+                        seq = self.store.next_seq(serial)
+                        self.store.outbox_push(serial, self._boot_id, seq, {"items": chunk},
+                                               max_rows=settings.outbox_max_rows)
+                    except Exception:                                # noqa: BLE001
+                        # Một serial lỗi (đĩa đầy, IOERR...) KHÔNG được giết vòng này
+                        # và KHÔNG được làm mất item của các serial còn lại. Chỉ trả
+                        # lại phần CHƯA ghi (mẻ lỗi + các mẻ sau), mẻ đã ghi giữ nguyên.
+                        self._flush_requeue(serial, items[start:])
+                        break
+
+    def _flush_requeue(self, serial, items) -> None:
+        """Ghi outbox lỗi: trả item về ĐẦU _pending[serial] (giữ thứ tự, item mới
+        đến trong lúc đó nằm sau), cắt bớt item cũ nhất nếu vượt trần. Gọi từ
+        trong khối except (log kèm traceback)."""
+        merged = list(items) + self._pending.get(serial, [])
+        over = len(merged) - FLUSH_REQUEUE_MAX_ITEMS
+        if over > 0:
+            merged = merged[over:]
+            self._flush_dropped += over
+        self._pending[serial] = merged
+        now = time.monotonic()
+        if (self._flush_err_logged_at is None
+                or now - self._flush_err_logged_at >= FLUSH_ERR_LOG_INTERVAL_S):
+            self._flush_err_logged_at = now
+            _logger.exception(
+                "flush outbox lỗi cho %s: giữ lại %d item trong RAM để thử lại "
+                "(đã bỏ %d item cũ vì vượt trần %d)",
+                serial, len(merged), self._flush_dropped, FLUSH_REQUEUE_MAX_ITEMS)
 
     # 21/09: một vòng CHỈ gửi một bản ghi rồi ngủ 0,2 s — tối đa ~2,2 bản/giây.
     # _flush_loop đẩy ra 1/submit_interval_s = 4 bản/giây. Sản xuất > tiêu thụ
