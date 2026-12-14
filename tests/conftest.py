@@ -6,10 +6,51 @@ không bị ảnh hưởng, nhưng test SAU NÀY cho config.py/Settings có th�
 đọc nhầm EDGE_* từ .env thật thay vì môi trường sạch nếu không dọn trước."""
 import copy
 import os
+import socket
+import sys
 
 import pytest
 
 import edge_collector.config as _config
+
+
+@pytest.fixture(autouse=True)
+def _no_real_network(monkeypatch):
+    """Không test nào được mở socket thật tới ngoài hay phân giải DNS (plan acm-edge-upgrade,
+    bước 7a: profile acm cầm khóa edge + gọi Odoo thật; một test lỡ chạy với EDGE_ACM_URL thật
+    sẽ gửi khóa đi). Vá connect/connect_ex/create_connection/getaddrinfo - KHÔNG vá việc tạo
+    socket (asyncio và paho dùng socketpair). Lần chạm nào cũng được ghi lại và làm test ĐỎ ở
+    cuối, kể cả khi code sản phẩm nuốt AssertionError bằng `except Exception`. Test nào cần tự
+    kiểm soát (vd `no_network` của test_acm_profile.py) vá đè lên fixture này."""
+    attempts = []
+
+    def deny(name):
+        def blocked(*args, **kwargs):
+            attempts.append(name)
+            raise AssertionError("test opened a real network connection: %s" % name)
+        return blocked
+
+    def deny_connect(name, real):
+        # Windows: socket.socketpair() là bản Python thuần, nó connect() tới 127.0.0.1 - mà
+        # asyncio dùng để tạo vòng lặp. Chỉ ở đó mới cho loopback đi qua (chưa chạy thử trên
+        # Windows - review 7a); các nền tảng khác chặn mọi connect.
+        blocked = deny(name)
+
+        def guarded(self, address, *args, **kwargs):
+            if (sys.platform == "win32" and isinstance(address, tuple) and address
+                    and address[0] in ("127.0.0.1", "::1")):
+                return real(self, address, *args, **kwargs)
+            return blocked(address)
+        return guarded
+
+    monkeypatch.setattr(socket.socket, "connect",
+                        deny_connect("socket.connect", socket.socket.connect))
+    monkeypatch.setattr(socket.socket, "connect_ex",
+                        deny_connect("socket.connect_ex", socket.socket.connect_ex))
+    monkeypatch.setattr(socket, "create_connection", deny("socket.create_connection"))
+    monkeypatch.setattr(socket, "getaddrinfo", deny("socket.getaddrinfo"))
+    yield
+    assert attempts == [], "real network used by a test: %s" % attempts
 
 
 @pytest.fixture(autouse=True)

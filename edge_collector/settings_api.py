@@ -717,8 +717,28 @@ def _render_field(f: dict, values: dict, errors: Dict[str, List[str]]) -> str:
          key, html.escape(f["hint"]), error_html)
 
 
+def _acm_panel_html(request: Request) -> str:
+    """Khối chỉ-đọc về việc đăng ký với Odoo V2 (CHỈ profile acm): mã kiểm tra để admin Odoo đối
+    chiếu trước khi duyệt. Khóa edge KHÔNG BAO GIỜ nằm ở đây. Mọi giá trị đều escape - name/note
+    do Odoo đặt. Trang này đã sau _check_setup_auth."""
+    acm = getattr(getattr(request.app.state, "agent", None), "acm", None)
+    if acm is None:
+        return ""
+    view = acm.view()
+    rows = [("State", view["state"]), ("Check code", view["check_code"] or "-"),
+            ("Edge code", view["code"] or "-"), ("Name", view["name"] or "-"),
+            ("Note", view["note"] or "-"), ("Last error", view["error"] or "-")]
+    items = "".join("<li><b>%s</b>: <code>%s</code></li>" % (html.escape(label), html.escape(str(value)))
+                    for label, value in rows)
+    return (
+        '<fieldset><legend>Odoo V2 enrolment</legend>'
+        '<p class="group-desc">Read the check code to the Odoo admin: it must match the one on '
+        'the pending request before they approve this edge. Read-only; the edge key is never '
+        'shown.</p><ul>%s</ul></fieldset>' % items)
+
+
 def _render(values: dict, errors: "Dict[str, List[str]]" = None, saved: bool = False,
-            api_key_masked: str = None, env_fingerprint: str = None) -> str:
+            api_key_masked: str = None, env_fingerprint: str = None, acm_html: str = "") -> str:
     errors = errors or {}
     if env_fingerprint is None:
         env_fingerprint = _env_fingerprint(_ENV_PATH)
@@ -784,6 +804,7 @@ def _render(values: dict, errors: "Dict[str, List[str]]" = None, saved: bool = F
 <p class="lede">Configure this edge without editing <code>.env</code> by hand.</p>
 <p class="notice">%s <span>Saving applies most changes immediately. Fields marked <b>restart</b> need edge_collector restarted (socket/storage opened once at startup).</span></p>
 %s
+%s
 <form method="post" action="/setup" novalidate>
 <input type="hidden" name="_env_fingerprint" value="%s">
 %s
@@ -805,7 +826,7 @@ def _render(values: dict, errors: "Dict[str, List[str]]" = None, saved: bool = F
 %s
 %s
 %s
-</body></html>""" % (_CSS, _ICON_RESTART, banner, html.escape(env_fingerprint), "".join(sections),
+</body></html>""" % (_CSS, _ICON_RESTART, banner, acm_html, html.escape(env_fingerprint), "".join(sections),
                      focus_script, _ACTIVITY_SCRIPT, _API_KEY_SCRIPT, _PCM_REQUESTS_SCRIPT)
 
 
@@ -1035,7 +1056,8 @@ async def setup_get(request: Request):
     denied = _check_setup_auth(request)
     if denied:
         return denied
-    return _render(_current_values(), api_key_masked=_current_api_key_masked(request))
+    return _render(_current_values(), api_key_masked=_current_api_key_masked(request),
+                    acm_html=_acm_panel_html(request))
 
 
 @router.get("/setup/api_key")
@@ -1141,7 +1163,8 @@ async def setup_post(request: Request):
                     errors={"_form": ["Rejected: request did not originate from the /setup "
                                        "page (possible CSRF) - reopen /setup and save from "
                                        "that page"]},
-                    api_key_masked=_current_api_key_masked(request)),
+                    api_key_masked=_current_api_key_masked(request),
+                    acm_html=_acm_panel_html(request)),
             status_code=403,
         )
     form = await request.form()
@@ -1166,7 +1189,8 @@ async def setup_post(request: Request):
                                        "(e.g. edited via SSH, or saved from another /setup tab) "
                                        "- reopen /setup to see the latest values, then re-apply "
                                        "your change."]},
-                    api_key_masked=_current_api_key_masked(request)),
+                    api_key_masked=_current_api_key_masked(request),
+                    acm_html=_acm_panel_html(request)),
             status_code=409,
         )
     errors = _validate(values)
@@ -1182,7 +1206,8 @@ async def setup_post(request: Request):
                 "localhost is not)" % (saving_raw or "")[:100]]
     if errors:
         return HTMLResponse(
-            _render(values, errors=errors, api_key_masked=_current_api_key_masked(request)),
+            _render(values, errors=errors, api_key_masked=_current_api_key_masked(request),
+                    acm_html=_acm_panel_html(request)),
             status_code=400)
     if not values["EDGE_CODE"]:
         # Để trống = "giữ nguyên" (đúng UX hint "leave blank to auto-generate
@@ -1206,7 +1231,8 @@ async def setup_post(request: Request):
                     errors={"_form": ["Could not write .env: %s - check that this file "
                                        "is writable by the container's uid 1000 (see "
                                        "README, section 'Running with Docker')" % exc]},
-                    api_key_masked=_current_api_key_masked(request)),
+                    api_key_masked=_current_api_key_masked(request),
+                    acm_html=_acm_panel_html(request)),
             status_code=500,
         )
     reload_settings(_ENV_PATH)
@@ -1219,4 +1245,5 @@ async def setup_post(request: Request):
         agent.odoo.refresh_base_url()
         if getattr(agent, "smt", None) is not None:
             agent.smt.client.refresh_base_url()
-    return _render(values, saved=True, api_key_masked=_current_api_key_masked(request))
+    return _render(values, saved=True, api_key_masked=_current_api_key_masked(request),
+                    acm_html=_acm_panel_html(request))

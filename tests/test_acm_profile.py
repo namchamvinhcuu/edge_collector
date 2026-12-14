@@ -34,6 +34,8 @@ from fastapi.testclient import TestClient
 
 import edge_collector.config as config
 import edge_collector.settings_api as settings_api
+from edge_collector import acm_identity
+from edge_collector.acm_client import AcmClient
 from edge_collector.acm_uplink import AcmUplink
 from edge_collector.config import settings
 from edge_collector.store import Store
@@ -1308,17 +1310,37 @@ async def test_acm_uplink_start_with_empty_url_uses_no_network_and_warns(
     assert up.status() == {"state": "disabled"}
 
 
-async def test_acm_uplink_skeleton_start_with_url_still_uses_no_network(tmp_path, no_network):
-    """Khung bước 6 chưa có kết nối hub: ngay cả khi có URL, start() cũng chưa mở
-    socket/gửi request (bước 7+ sẽ đổi test này khi thêm đăng ký thật)."""
+async def test_acm_uplink_start_with_url_creates_identity_and_starts_the_enrolment_loop(
+        tmp_path, monkeypatch):
+    """Bước 7a+7b: có URL thì start() nạp/sinh khóa edge (lưu bền), dựng AcmClient và chạy vòng
+    đăng ký. Test chỉ dùng MockTransport (guard mạng autouse bắt mọi socket thật)."""
     settings.acm_url = "https://odoo.example.com"
-    up = AcmUplink(Store(tmp_path / "acm.db"))
+    # register() dựng `machine` (đọc /etc/machine-id, UDP connect để lấy IP LAN): vá để không
+    # chạm đĩa/mạng thật - giống tests/test_acm_client.py.
+    monkeypatch.setattr(acm_identity, "_machine_id", lambda: "mid-123")
+    monkeypatch.setattr(acm_identity, "_lan_ip", lambda: "192.168.1.5")
+    store = Store(tmp_path / "acm.db")
+    seen = []
+
+    def handler(request):
+        seen.append(request.url.path)
+        return httpx.Response(200, json={"jsonrpc": "2.0", "id": 1, "result": {
+            "status": "pending", "code": "", "name": "", "note": ""}})
+
+    up = AcmUplink(store, client_factory=lambda: AcmClient(transport=httpx.MockTransport(handler)))
 
     await up.start()
-    await up.stop()
 
-    assert no_network == []
-    assert up.status() == {"state": "configured"}
+    assert up.identity is not None and up.client is not None
+    assert store.kv_get("acm_edge_key") == up.identity.key
+    assert up.status() == {"state": "configured", "enrol": "new"}     # chưa kịp chạy bước nào
+    for _ in range(50):
+        if seen:
+            break
+        await asyncio.sleep(0.01)
+    assert seen == ["/pcm/v2/edge/register"]
+    await up.stop()
+    assert up.client is None
 
 
 async def test_edge_agent_acm_with_empty_url_start_stop_uses_no_network(

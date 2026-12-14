@@ -49,6 +49,9 @@ async def ops_state(request: Request, since: int = 0):
         "events": events,
         "cursor": c.traffic[-1]["seq"] if c.traffic else since,
         "outbox": agent.store.outbox_count(),
+        # Profile acm: trạng thái đăng ký + mã kiểm tra (không có khóa). Sau cổng setup-auth;
+        # name/note do Odoo đặt nên JS bên dưới chỉ dùng textContent.
+        "acm": None if getattr(agent, "acm", None) is None else agent.acm.view(),
     })
 
 
@@ -125,6 +128,12 @@ PAGE = """<!DOCTYPE html>
     <span class="sub"><span class="dot" id="brokerDot"></span> <span id="brokerTxt">đang nối…</span></span>
     <span class="sub" id="nodeTxt"></span>
   </header>
+
+  <section id="acmBox" class="hide">
+    <div class="cards" id="acmCards"></div>
+    <p class="foot">Odoo V2: đọc <b>mã kiểm tra</b> cho admin Odoo, nó phải khớp với mã trên yêu cầu
+       đang chờ trước khi họ duyệt edge này. <span id="acmNote"></span></p>
+  </section>
 
   <div class="tabs" role="tablist">
     <button role="tab" aria-selected="true"  onclick="tab('lamps')">4 đèn</button>
@@ -232,6 +241,26 @@ function drawLog() {
   }).join('');
 }
 
+function drawAcm(a) {
+  var box = document.getElementById('acmBox');
+  if (!a) { box.className = 'hide'; return; }
+  box.className = '';
+  var cards = document.getElementById('acmCards');
+  cards.textContent = '';
+  [['Trạng thái Odoo V2', a.state], ['Mã kiểm tra', a.check_code], ['Mã edge', a.code],
+   ['Tên', a.name], ['Lỗi gần nhất', a.error], ['Lần thử sau (giây)', a.next_attempt_s]
+  ].forEach(function (x) {
+    var card = document.createElement('div'), b = document.createElement('b'),
+        sp = document.createElement('span');
+    card.className = 'card';
+    b.textContent = (x[1] === '' || x[1] === null || x[1] === undefined) ? '-' : String(x[1]);
+    sp.textContent = x[0];
+    card.appendChild(b); card.appendChild(sp);
+    cards.appendChild(card);
+  });
+  document.getElementById('acmNote').textContent = a.note || '';
+}
+
 function poll() {
   fetch('/ops/api/state?since=' + cursor, { cache: 'no-store' })
     .then(function (r) { return r.json(); })
@@ -253,6 +282,7 @@ function poll() {
       }
       drawLamps(s);
       drawCards(s);
+      drawAcm(s.acm);
     })
     .catch(function () {
       document.getElementById('brokerDot').style.background = 'var(--warn)';

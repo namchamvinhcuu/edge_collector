@@ -47,13 +47,10 @@ def _int_in(name, default, lo, hi):
     return val if lo <= val <= hi else default
 
 
-def normalize_acm_url(raw) -> str:
-    """URL gốc Odoo V2 đã chuẩn hóa, hoặc "" nếu KHÔNG dùng được (fail-closed).
-    Chấp nhận đúng: scheme https (không phân biệt hoa/thường), có hostname, cổng
-    hợp lệ nếu có, KHÔNG user:password, KHÔNG query/fragment, KHÔNG khoảng
-    trắng/ký tự điều khiển. Khóa edge đi trong body /register và là mật khẩu MQTT
-    của hub nên chỉ gửi tới một https base rõ ràng. Cả /setup lẫn acm_client dùng
-    chung hàm này - .env sửa tay không vượt được kiểm tra của form."""
+def _normalize_base_url(raw, scheme: str) -> str:
+    """Lõi của normalize_acm_url/normalize_hub_url: đúng `scheme` (không phân biệt
+    hoa/thường), có hostname, cổng hợp lệ nếu có, KHÔNG user:password, KHÔNG
+    query/fragment, KHÔNG khoảng trắng/ký tự điều khiển/dấu "\\". Trả "" nếu hỏng."""
     if not isinstance(raw, str):
         return ""
     url = raw.strip()
@@ -68,11 +65,25 @@ def normalize_acm_url(raw) -> str:
         return ""
     if port == 0 or parts.netloc.endswith(":"):      # cổng 0 / "host:" rỗng
         return ""
-    if (parts.scheme.lower() != "https" or not host or parts.username is not None
+    if (parts.scheme.lower() != scheme or not host or parts.username is not None
             or parts.password is not None or parts.query or parts.fragment
             or "?" in url or "#" in url or "@" in parts.netloc):
         return ""
-    return "https://" + parts.netloc + parts.path.rstrip("/")
+    return scheme + "://" + parts.netloc + parts.path.rstrip("/")
+
+
+def normalize_acm_url(raw) -> str:
+    """URL gốc Odoo V2 đã chuẩn hóa, hoặc "" nếu KHÔNG dùng được (fail-closed).
+    Chỉ https: khóa edge đi trong body /register nên chỉ gửi tới một https base rõ
+    ràng. Cả /setup lẫn acm_client dùng chung hàm này - .env sửa tay không vượt
+    được kiểm tra của form."""
+    return _normalize_base_url(raw, "https")
+
+
+def normalize_hub_url(raw) -> str:
+    """URL hub MQTT-over-WebSocket do Odoo trả (mqtt.url) đã chuẩn hóa, hoặc "".
+    Chỉ wss: khóa edge là mật khẩu MQTT của hub - ws:// sẽ gửi nó dạng rõ."""
+    return _normalize_base_url(raw, "wss")
 
 
 def _acm_url_from_env() -> str:
