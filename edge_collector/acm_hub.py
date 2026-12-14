@@ -23,6 +23,8 @@ import json
 import logging
 import random
 import re
+import select
+import ssl
 import threading
 import time
 from typing import Any, Callable, Optional
@@ -44,6 +46,8 @@ BACKOFF_JITTER = (0.8, 1.2)
 STABLE_S = 30.0               # kết nối sống >= chừng này thì bộ đếm lỗi về 0
 SHUTDOWN_FLUSH_S = 2.0        # chờ PUBACK của `_state offline` khi dừng êm
 DOWN_MAX_BYTES = 65536        # `_down` lớn hơn: bỏ (chưa có bước nào xử lý, chặn tin to bất thường)
+WS_WRITE_STALL_S = 30.0       # ghi một khung WebSocket không tiến triển byte nào chừng này: coi như mất kết nối
+WS_WRITE_WAIT_S = 0.5         # một lần chờ socket ghi được (cũng là độ trễ tối đa của cờ dừng khi đang ghi)
 _EARLY_ACKS_MAX = 256
 
 STATUS_STOPPED = "stopped"
@@ -136,6 +140,8 @@ class AcmHub:
         self._reconnects = 0
         self._attempted = False
         self._conn_ok = False
+        self._epoch = 0                # +1 mỗi lần CONNACK ok: bước xả dùng để chạy lại đồng hồ ack
+        self._closing = False          # đang dừng êm: vòng ghi WebSocket không bị cờ dừng huỷ nữa
 
     # ------------------------------------------------------------------
     # vòng đời
@@ -150,6 +156,7 @@ class AcmHub:
             self._early_acks.clear()
             self._rec_mid = None
         self._attempted = False               # client mới chưa có host: connect() trước, reconnect() sau
+        self._closing = False
         self._stop.clear()
         self._force.clear()
         self._status = STATUS_CONNECTING
@@ -183,6 +190,11 @@ class AcmHub:
     @property
     def connected(self) -> bool:
         return self._connected
+
+    @property
+    def epoch(self) -> int:
+        """Số lần đã kết nối thành công (CONNACK ok). Đổi = vừa nối lại, paho sắp gửi lại tin QoS1 đang giữ."""
+        return self._epoch
 
     @property
     def rec_in_flight(self) -> bool:
@@ -284,6 +296,7 @@ class AcmHub:
                 fails += 1
                 self._fail(STATUS_ERROR, _text(exc), fails)
                 continue
+            self._complete_ws_writes(client)
             began = time.monotonic()
             reason = self._serve(client)
             if self._stop.is_set():
@@ -294,6 +307,53 @@ class AcmHub:
             self._fail(STATUS_ERROR if reason != "refused" else STATUS_REFUSED, self._error or reason, fails)
         self._graceful_close(client)
         self._status = STATUS_STOPPED
+
+    def _complete_ws_writes(self, client) -> None:
+        """paho 1.6.1 `WebsocketWrapper._send_impl` trả 0 khi socket chỉ nhận một phần khung; `_packet_write`
+        đã lấy gói ra khỏi hàng đợi nên phần đuôi nằm lại trong `_sendbuffer` và gói tiếp theo bị bỏ: một tin
+        lớn hơn bộ đệm gửi của kernel (lô `_rec` ~400 KB) không bao giờ tới nơi, và nối lại gửi lại đúng khung
+        đó nên cũng không chữa được (đo ở bước 12b). Thay bằng bản ghi CHO ĐỦ khung trên luồng mạng (luồng
+        duy nhất ghi socket, xem `client._thread`): lặp send + chờ ghi được; dừng khi có cờ dừng; không
+        nhúc nhích byte nào quá WS_WRITE_STALL_S thì ném ConnectionError (paho coi là mất kết nối).
+        Lưu ý TLS: `SSLSocket.send` chỉ trả WantWrite hoặc ĐỦ độ dài (không bao giờ một phần), nên trên wss
+        "không tiến triển" thực chất là giới hạn thời gian cho CẢ khung (đo ở review 12b: 30 s dù server
+        vẫn đọc đều). Uplink cần >= ~16 KB/s cho lô 400 KB (cùng ngưỡng với timeout ack của bước xả).
+        Không phải WebsocketWrapper (client giả, transport khác) -> không làm gì."""
+        sock = getattr(client, "_sock", None)
+        if sock is None or not (hasattr(sock, "_sendbuffer") and hasattr(sock, "_create_frame")
+                                and hasattr(sock, "_socket")):
+            return
+        stop = self._stop
+
+        def send_impl(data):
+            if len(sock._sendbuffer) == 0:
+                frame = sock._create_frame(sock.OPCODE_BINARY, bytearray(data))
+                sock._sendbuffer.extend(frame)
+                sock._requested_size = len(data)
+            progressed = time.monotonic()
+            while sock._sendbuffer:
+                closing = self._closing        # dừng êm đang đẩy `offline`: vẫn phải ghi, nhưng chờ ngắn
+                if stop.is_set() and not closing:
+                    raise ConnectionAbortedError("hub stopping")
+                want_read = False
+                try:
+                    sent = sock._socket.send(sock._sendbuffer)
+                except ssl.SSLWantReadError:
+                    sent, want_read = 0, True
+                except (BlockingIOError, ssl.SSLWantWriteError):
+                    sent = 0
+                if sent > 0:
+                    sock._sendbuffer = sock._sendbuffer[sent:]
+                    progressed = time.monotonic()
+                    continue
+                if time.monotonic() - progressed > (SHUTDOWN_FLUSH_S if closing else WS_WRITE_STALL_S):
+                    raise ConnectionError("websocket write stalled")
+                waiting = [sock._socket] if want_read else []
+                writing = [] if want_read else [sock._socket]
+                select.select(waiting, writing, [], WS_WRITE_WAIT_S)
+            return sock._requested_size
+
+        sock._send_impl = send_impl
 
     def _serve(self, client) -> str:
         """Chạy loop() tới khi lỗi/cờ. Trả lý do thoát ("forced", "refused", "lost")."""
@@ -325,8 +385,9 @@ class AcmHub:
 
     def _graceful_close(self, client) -> None:
         """Dừng êm: `offline` retained TRƯỚC khi ngắt (disconnect() sạch bỏ will -> không ai báo offline)."""
+        self._closing = True
         send_disconnect = True
-        drop_socket = False                   # đóng socket KHÔNG DISCONNECT -> broker phát will `offline`
+        drop_socket = False                  # đóng socket KHÔNG DISCONNECT -> broker phát will `offline`
         try:
             if self._connected:
                 info = client.publish(self._topics["state"], b"offline", qos=1, retain=True)
@@ -391,6 +452,7 @@ class AcmHub:
         self._error = ""
         self._status = STATUS_CONNECTED
         self._conn_ok = True
+        self._epoch += 1
         self._set_connected(True)
         try:
             client.subscribe(self._topics["down"], 1)         # clean_session: phải subscribe lại mỗi lần

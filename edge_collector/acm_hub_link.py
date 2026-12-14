@@ -56,6 +56,8 @@ class HubLink:
         self._clock = clock
         self.liveness = None                  # NodeLiveness của AcmRows (gắn qua attach)
         self.birth_fn: Callable[[str, str], dict] = lambda serial, channel: {}
+        self.on_ack: Callable[[int], None] = lambda mid: None    # bước xả outbox gắn vào (acm_drain)
+        self._generation = 0                  # tăng mỗi lần dựng hub: PUBACK của hub cũ bị bỏ
         self.hub: Optional[AcmHub] = None
         self._lingering: Optional[AcmHub] = None    # hub đã yêu cầu dừng nhưng luồng còn kẹt
         self._target: Optional[tuple] = None
@@ -149,10 +151,13 @@ class HubLink:
         if not (isinstance(code, str) and CODE_RE.match(code)):
             self.error = "invalid edge code"
             return
+        self._generation += 1
+        generation = self._generation
         try:
             hub = self._hub_factory(
                 code, self._key_fn(), url, asyncio.get_running_loop(),
                 on_connected=self._on_connected, on_disconnected=self._on_disconnected,
+                on_ack=lambda mid: self._on_ack(generation, mid),
                 max_inflight=max(20, 3 * settings.acm_max_nodes + 20))
             hub.start()
         except ValueError as exc:
@@ -174,6 +179,11 @@ class HubLink:
 
     def _on_disconnected(self) -> None:
         self._presented.clear()
+
+    def _on_ack(self, generation: int, mid: int) -> None:
+        """PUBACK của hub: chỉ hub HIỆN TẠI được tính (mid của một client cũ có thể trùng mid hiện tại)."""
+        if generation == self._generation and self.hub is not None:
+            self.on_ack(mid)
 
     def _current_ip(self) -> str:
         now = self._clock()

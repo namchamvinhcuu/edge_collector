@@ -1590,14 +1590,15 @@ async def test_loop_ending_by_itself_without_an_exception_logs_no_class_suffix(w
     up = await world.boot()
     up._stopping.set()                                                  # the idle loop just returns
 
-    await asyncio.wait({up._task, up._nodes_task, up._hub_task}, timeout=2)
+    await asyncio.wait({up._task, up._nodes_task, up._hub_task, up._drain_task}, timeout=2)
     await asyncio.sleep(0)
 
-    # Cả vòng announce node (bước 10) và vòng kết nối hub (bước 12a) cũng thoát khi _stopping bật:
-    # cùng quy ước "tự kết thúc = lỗi".
+    # Cả vòng announce node (bước 10), vòng kết nối hub (bước 12a) và vòng xả outbox (bước 12b)
+    # cũng thoát khi _stopping bật: cùng quy ước "tự kết thúc = lỗi".
     assert sorted(r.getMessage() for r in error_records(acm_logs)) == [
         "profile acm: vòng announce node đã dừng bất thường",
         "profile acm: vòng kết nối hub đã dừng bất thường",
+        "profile acm: vòng xả outbox đã dừng bất thường",
         "profile acm: vòng đăng ký đã dừng bất thường"]
     assert up.state == "stopped"
 

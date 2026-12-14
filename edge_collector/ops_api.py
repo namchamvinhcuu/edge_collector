@@ -47,6 +47,7 @@ async def ops_state(request: Request, since: int = 0):
     if acm is not None:
         acm["nodes"] = agent.acm.nodes_view()        # node ảo + câu trả lời /nodes; không có bí mật
         acm["hub"] = agent.acm.hub_view()            # kết nối hub MQTT: trạng thái, lỗi ngắn, nối lại
+        acm["drain"] = agent.acm.drain_view()        # xả outbox: lô đang bay, đã gửi/lọc, ép nối lại
         if getattr(agent, "acm_rows", None) is not None:
             acm["outbox"] = agent.acm_rows.view()    # hàng đo chờ gửi: lô/hàng/byte, hàng bỏ, lỗi flush
     return JSONResponse({
@@ -290,6 +291,12 @@ function drawAcm(a) {
    ['Lỗi file nguồn', a.config ? a.config.error : ''],
    ['Hub MQTT', a.hub ? a.hub.state : ''], ['Lỗi hub', a.hub ? a.hub.error : ''],
    ['Hub nối lại (lần)', a.hub ? a.hub.reconnects : ''],
+   ['Hàng đã gửi hub (PUBACK)', a.drain ? a.drain.sent_rows : ''],
+   ['Hàng đang chờ PUBACK', a.drain ? a.drain.inflight_rows : ''],
+   ['Ép nối lại do không PUBACK (lần)', a.drain ? a.drain.forced_reconnects : ''],
+   ['Hàng bỏ (node thu hồi/từ chối)', a.drain ? a.drain.filtered_rows : ''],
+   ['Hàng bỏ (lô hỏng không mã hoá được)', a.drain ? a.drain.unsendable_rows : ''],
+   ['Lỗi xả outbox', a.drain ? a.drain.error : ''],
    ['Hàng đo chờ gửi', a.outbox ? a.outbox.rows : ''],
    ['Hàng đo đã bỏ (trần outbox)', a.outbox ? a.outbox.dropped : ''],
    ['Hàng đo trong RAM', a.outbox ? a.outbox.pending : ''],

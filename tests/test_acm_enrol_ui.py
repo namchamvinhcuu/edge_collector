@@ -174,9 +174,13 @@ async def test_ops_state_carries_the_view_dict_for_acm(make_rig):
     nodes_view = body.pop("nodes")                          # virtual nodes + announce (step 10)
     outbox = body.pop("outbox")                             # measurement rows waiting (step 11)
     hub = body.pop("hub")                                   # hub MQTT connection (step 12a)
+    drain = body.pop("drain")                               # outbox drain (step 12b)
     assert body == rig.up.view()
     assert hub == rig.up.hub_view()
     assert set(hub) == {"state", "error", "reconnects", "host", "nodes"}
+    assert drain == rig.up.drain_view()
+    assert set(drain) == {"inflight_rows", "inflight_age_s", "sent_rows", "sent_batches",
+                          "filtered_rows", "unsendable_rows", "forced_reconnects", "error"}
     assert outbox == rig.agent.acm_rows.view()
     assert set(outbox) == {"batches", "rows", "bytes", "dropped", "oldest_age_s", "pending",
                            "error", "discarded"}

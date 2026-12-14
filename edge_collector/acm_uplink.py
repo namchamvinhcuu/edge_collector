@@ -33,6 +33,7 @@ from typing import Callable, Optional
 
 from .acm_client import (ERR_HUB_URL, KIND_CONFIG, KIND_FAILED, KIND_OK, KIND_REFUSED,
                          KIND_TRANSIENT, KIND_UNKNOWN, AcmClient, AcmResult, AcmStatus)
+from .acm_drain import AcmDrain
 from .acm_hub import CODE_RE as HUB_CODE_RE
 from .acm_hub_link import HubLink
 from .acm_identity import CODE_HINT_RE, AcmIdentity, load_or_create_identity
@@ -165,6 +166,10 @@ class AcmUplink:
         self.link = HubLink(self._hub_target, lambda: self.identity.key if self.identity else "",
                             self.nodes, **link_args)
         self._hub_task: Optional[asyncio.Task] = None
+        # --- xả acm_outbox lên hub (bước 12b) ---
+        self.drain = AcmDrain(store, self.nodes, lambda: self.link.hub)
+        self.link.on_ack = self.drain.acked
+        self._drain_task: Optional[asyncio.Task] = None
 
     def attach(self, rows=None, birth_fn: Optional[Callable[[str, str], dict]] = None) -> None:
         """Gắn phần của EdgeAgent mà AcmUplink không tự có: liveness của AcmRows (online/offline
@@ -213,6 +218,8 @@ class AcmUplink:
         self._nodes_task.add_done_callback(self._on_nodes_loop_done)
         self._hub_task = asyncio.create_task(self.link.run(self._stopping))
         self._hub_task.add_done_callback(self._on_hub_loop_done)
+        self._drain_task = asyncio.create_task(self.drain.run(self._stopping))
+        self._drain_task.add_done_callback(self._on_drain_loop_done)
         _logger.info("profile acm: định danh sẵn sàng, mã kiểm tra %s, trạng thái %s",
                      identity.check_code, self._state)
 
@@ -221,9 +228,10 @@ class AcmUplink:
         task, self._task = self._task, None
         nodes_task, self._nodes_task = self._nodes_task, None
         hub_task, self._hub_task = self._hub_task, None
+        drain_task, self._drain_task = self._drain_task, None
         # Huỷ TẤT CẢ trước rồi mới chờ: chờ từng cái một cho vòng kia kịp thoát "bình thường" (vì
-        # _stopping đã bật) và bị _on_*_loop_done log lỗi giả.
-        pending = [t for t in (task, nodes_task, hub_task) if t is not None]
+        # _stopping đã bật) và bị _on_*_loop_done log lỗi giả. Vòng xả dừng TRƯỚC khi hub bị ngắt.
+        pending = [t for t in (task, nodes_task, hub_task, drain_task) if t is not None]
         for t in pending:
             t.cancel()
         if pending:
@@ -259,6 +267,17 @@ class AcmUplink:
         exc = task.exception()
         _logger.error("profile acm: vòng kết nối hub đã dừng bất thường%s",
                       (": %s" % type(exc).__name__) if exc is not None else "")
+
+    def _on_drain_loop_done(self, task: "asyncio.Task") -> None:
+        if task.cancelled():
+            return
+        exc = task.exception()
+        _logger.error("profile acm: vòng xả outbox đã dừng bất thường%s",
+                      (": %s" % type(exc).__name__) if exc is not None else "")
+
+    def drain_view(self) -> dict:
+        """Trạng thái xả outbox cho /ops: lô đang bay, tổng đã gửi/lọc, số lần ép nối lại, lỗi ngắn."""
+        return self.drain.view()
 
     def hub_view(self) -> dict:
         """Trạng thái kết nối hub cho /ops: off|connecting|connected|refused|error (+ lỗi ngắn, số lần
