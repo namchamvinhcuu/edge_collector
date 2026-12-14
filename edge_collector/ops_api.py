@@ -46,6 +46,7 @@ async def ops_state(request: Request, since: int = 0):
         acm["config"] = agent.acm_config.status()    # file nguồn cục bộ: trạng thái + lỗi, không nội dung
     if acm is not None:
         acm["nodes"] = agent.acm.nodes_view()        # node ảo + câu trả lời /nodes; không có bí mật
+        acm["hub"] = agent.acm.hub_view()            # kết nối hub MQTT: trạng thái, lỗi ngắn, nối lại
         if getattr(agent, "acm_rows", None) is not None:
             acm["outbox"] = agent.acm_rows.view()    # hàng đo chờ gửi: lô/hàng/byte, hàng bỏ, lỗi flush
     return JSONResponse({
@@ -287,6 +288,8 @@ function drawAcm(a) {
    ['Tên', a.name], ['Lỗi gần nhất', a.error], ['Lần thử sau (giây)', a.next_attempt_s],
    ['File nguồn', a.config ? a.config.state : ''], ['Số nguồn', a.config ? a.config.sources : ''],
    ['Lỗi file nguồn', a.config ? a.config.error : ''],
+   ['Hub MQTT', a.hub ? a.hub.state : ''], ['Lỗi hub', a.hub ? a.hub.error : ''],
+   ['Hub nối lại (lần)', a.hub ? a.hub.reconnects : ''],
    ['Hàng đo chờ gửi', a.outbox ? a.outbox.rows : ''],
    ['Hàng đo đã bỏ (trần outbox)', a.outbox ? a.outbox.dropped : ''],
    ['Hàng đo trong RAM', a.outbox ? a.outbox.pending : ''],

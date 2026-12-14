@@ -111,6 +111,9 @@ class EdgeAgent:
         self.acm_config = AcmConfigWatcher(self.manager) if self.acm is not None else None
         # Hàng đo `_rec` của profile acm: RAM -> acm_outbox bền mỗi ACM_FLUSH_S (bước 11).
         self.acm_rows = AcmRows(self.store, self.acm.nodes) if self.acm is not None else None
+        if self.acm is not None:
+            # liveness (online/offline của node) + nguồn của node cho `_birth` trên hub (bước 12a).
+            self.acm.attach(rows=self.acm_rows, birth_fn=self._acm_birth_config)
         self._acm_observe_err = False
         self._acm_flush_err_classes: set = set()
 
@@ -176,6 +179,11 @@ class EdgeAgent:
         if ts is not None:
             item["ts"] = int(ts * 1000)
         self._pending.setdefault(serial, []).append(item)
+
+    def _acm_birth_config(self, serial: str, ch: str) -> dict:
+        """`config` của `_birth` trên hub: loại nguồn của node (driver, hoặc "node" = node đẩy tới)."""
+        drv = self.manager.driver_for_channel(serial, ch) if ch else None
+        return {"source": getattr(drv, "kind", "node") if drv is not None else "node"}
 
     def push_node_reading(self, serial, ch, v, s, q, ts, stable):
         """Lối vào từ node_api.py (node HTTP đẩy thẳng, kind=http_node) — cùng

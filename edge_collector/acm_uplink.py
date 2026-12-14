@@ -33,6 +33,8 @@ from typing import Callable, Optional
 
 from .acm_client import (ERR_HUB_URL, KIND_CONFIG, KIND_FAILED, KIND_OK, KIND_REFUSED,
                          KIND_TRANSIENT, KIND_UNKNOWN, AcmClient, AcmResult, AcmStatus)
+from .acm_hub import CODE_RE as HUB_CODE_RE
+from .acm_hub_link import HubLink
 from .acm_identity import CODE_HINT_RE, AcmIdentity, load_or_create_identity
 from .acm_nodes import Announce, AcmNodes
 from .config import normalize_acm_url, normalize_hub_url, settings
@@ -114,10 +116,11 @@ def _counter(value) -> int:
 class AcmUplink:
     def __init__(self, store: Store, client_factory: Optional[Callable[[], AcmClient]] = None,
                  clock: Callable[[], float] = time.time,
-                 rand: Callable[[float, float], float] = random.uniform):
-        """`client_factory`/`clock`/`rand`: chỉ để test (MockTransport, đồng hồ giả, jitter cố
-        định). Đồng hồ là giờ treo tường (time.time) vì mốc `next_register_ts` phải sống qua
-        restart."""
+                 rand: Callable[[float, float], float] = random.uniform,
+                 hub_factory: Optional[Callable[..., object]] = None):
+        """`client_factory`/`clock`/`rand`/`hub_factory`: chỉ để test (MockTransport, đồng hồ giả,
+        jitter cố định, hub giả không mở mạng). Đồng hồ là giờ treo tường (time.time) vì mốc
+        `next_register_ts` phải sống qua restart."""
         self.store = store
         self.identity: Optional[AcmIdentity] = None
         self.client: Optional[AcmClient] = None
@@ -157,6 +160,27 @@ class AcmUplink:
         self._ann_failed_streak = 0
         self._ann_unsupported = False
         self._ann_exc_logged: set = set()
+        # --- kết nối hub MQTT + báo diện node (bước 12a) ---
+        link_args = {"hub_factory": hub_factory} if hub_factory is not None else {}
+        self.link = HubLink(self._hub_target, lambda: self.identity.key if self.identity else "",
+                            self.nodes, **link_args)
+        self._hub_task: Optional[asyncio.Task] = None
+
+    def attach(self, rows=None, birth_fn: Optional[Callable[[str, str], dict]] = None) -> None:
+        """Gắn phần của EdgeAgent mà AcmUplink không tự có: liveness của AcmRows (online/offline
+        của node) và hàm dựng `config` cho `_birth` (nguồn của node)."""
+        if rows is not None:
+            self.link.liveness = rows.liveness
+        if birth_fn is not None:
+            self.link.birth_fn = birth_fn
+
+    def _hub_target(self) -> Optional[tuple]:
+        """(mã edge, URL hub) khi ĐƯỢC PHÉP kết nối: đang active, có URL wss, mã hợp lệ. Rời
+        trạng thái active (rejected/revoked) -> None -> HubLink dừng hub."""
+        url = self.hub_url
+        if self._state != STATE_ACTIVE or not url or not HUB_CODE_RE.match(self._code or ""):
+            return None
+        return self._code, url
 
     # ------------------------------------------------------------------
     # vòng đời
@@ -187,6 +211,8 @@ class AcmUplink:
         self._task.add_done_callback(self._on_loop_done)
         self._nodes_task = asyncio.create_task(self._announce_loop())
         self._nodes_task.add_done_callback(self._on_nodes_loop_done)
+        self._hub_task = asyncio.create_task(self.link.run(self._stopping))
+        self._hub_task.add_done_callback(self._on_hub_loop_done)
         _logger.info("profile acm: định danh sẵn sàng, mã kiểm tra %s, trạng thái %s",
                      identity.check_code, self._state)
 
@@ -194,13 +220,15 @@ class AcmUplink:
         self._stopping.set()
         task, self._task = self._task, None
         nodes_task, self._nodes_task = self._nodes_task, None
-        # Huỷ CẢ HAI trước rồi mới chờ: chờ từng cái một cho vòng kia kịp thoát "bình thường" (vì
+        hub_task, self._hub_task = self._hub_task, None
+        # Huỷ TẤT CẢ trước rồi mới chờ: chờ từng cái một cho vòng kia kịp thoát "bình thường" (vì
         # _stopping đã bật) và bị _on_*_loop_done log lỗi giả.
-        pending = [t for t in (task, nodes_task) if t is not None]
+        pending = [t for t in (task, nodes_task, hub_task) if t is not None]
         for t in pending:
             t.cancel()
         if pending:
             await asyncio.gather(*pending, return_exceptions=True)
+        await self.link.stop()            # đẩy `_state offline` rồi ngắt hub (êm, chặn vài giây ở luồng phụ)
         self.nodes.flush()                # node/kênh vừa thấy, chưa kịp ghi
         client, self.client = self.client, None
         if client is None:
@@ -224,6 +252,18 @@ class AcmUplink:
         exc = task.exception()
         _logger.error("profile acm: vòng announce node đã dừng bất thường%s",
                       (": %s" % type(exc).__name__) if exc is not None else "")
+
+    def _on_hub_loop_done(self, task: "asyncio.Task") -> None:
+        if task.cancelled():
+            return
+        exc = task.exception()
+        _logger.error("profile acm: vòng kết nối hub đã dừng bất thường%s",
+                      (": %s" % type(exc).__name__) if exc is not None else "")
+
+    def hub_view(self) -> dict:
+        """Trạng thái kết nối hub cho /ops: off|connecting|connected|refused|error (+ lỗi ngắn, số lần
+        nối lại, host, số node đã báo diện). KHÔNG có khóa/URL đầy đủ."""
+        return self.link.view()
 
     # ------------------------------------------------------------------
     # đọc trạng thái

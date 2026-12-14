@@ -53,6 +53,69 @@ def _no_real_network(monkeypatch):
     assert attempts == [], "real network used by a test: %s" % attempts
 
 
+class InertHub:
+    """Stand-in for `AcmHub` (plan acm-edge-upgrade, step 12a): never starts a thread nor a paho
+    client, so a test that drives `AcmUplink` to `active` with a fake wss:// hub URL cannot reach
+    the network. It never connects, so `HubLink` presents nothing through it."""
+
+    def __init__(self, code, key, url, loop=None, **kwargs):
+        self.code = code
+        self.url = url
+        self.started = False
+        self.stopped = False
+
+    def start(self):
+        self.started = True
+
+    def stop(self, timeout=0.0):
+        self.stopped = True
+        return True
+
+    @property
+    def alive(self):
+        """Same contract as AcmHub.alive: a started, not yet stopped hub has a running thread."""
+        return self.started and not self.stopped
+
+    @property
+    def connected(self):
+        return False
+
+    def request_reconnect(self):
+        pass
+
+    def status(self):
+        return {"state": "connecting", "error": "", "reconnects": 0, "connected_since": 0.0,
+                "host": self.url.split("://", 1)[-1].split("/", 1)[0]}
+
+    def publish(self, topic, payload, *, retain=False, dedupe=False, kind="", dedupe_key=None):
+        return "offline", None
+
+
+@pytest.fixture(autouse=True)
+def _inert_acm_hub(request, monkeypatch):
+    """`HubLink` binds `hub_factory=AcmHub` as a keyword default, so patching the name in
+    acm_hub_link would not reach it. Every `HubLink` built without an explicit factory (that is,
+    every one built by `AcmUplink`) gets `InertHub` instead of a real paho client. A test that
+    wants the production default marks itself `@pytest.mark.real_hub`; tests of the hub itself
+    pass their own factory and are not affected."""
+    if request.node.get_closest_marker("real_hub"):
+        return
+    from edge_collector.acm_hub_link import HubLink
+
+    original = HubLink.__init__
+
+    def init(self, *args, **kwargs):
+        kwargs.setdefault("hub_factory", InertHub)
+        original(self, *args, **kwargs)
+
+    monkeypatch.setattr(HubLink, "__init__", init)
+
+
+def pytest_configure(config):
+    config.addinivalue_line(
+        "markers", "real_hub: keep the production AcmHub as HubLink's default factory (no InertHub)")
+
+
 @pytest.fixture(autouse=True)
 def _clean_edge_env(monkeypatch):
     for key in list(os.environ):

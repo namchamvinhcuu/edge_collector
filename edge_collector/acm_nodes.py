@@ -212,6 +212,22 @@ class AcmNodes:
         acm_ch = node.chmap.get(ch) if isinstance(ch, str) else None
         return (node.acm_serial, acm_ch) if acm_ch else None
 
+    def hub_nodes(self) -> Optional[list]:
+        """Node có serial Odoo và chưa bị thu hồi/từ chối, để báo diện trên hub (`_state`/`_birth`/
+        `_claim`): [{acm_serial, serial, name, state, channel, secret_sha256}], theo acm_serial.
+        Bí mật được sinh/ghi bền như announce (cùng `prepare`); chỉ sha256 đi ra. None = CHƯA sẵn sàng
+        (load_error / không ghi được: lý do đã log) - khác với [] = không có node nào."""
+        announce = self.prepare()
+        if announce is None:
+            return None
+        hashes = {e["serial"]: e["secret_sha256"] for e in announce.entries}
+        with self._lock:
+            return [{"acm_serial": n.acm_serial, "serial": n.serial, "name": n.serial[:_NAME_MAX],
+                     "state": n.state, "channel": next(iter(n.chmap), ""),
+                     "secret_sha256": hashes[n.acm_serial]}
+                    for n in sorted(self._nodes.values(), key=lambda n: n.acm_serial)
+                    if n.acm_serial in hashes and n.state not in BLOCKED_STATES]
+
     def blocked_serials(self) -> set:
         """Serial Odoo của node bị thu hồi/từ chối: lúc DRAIN, hàng đã xếp hàng của chúng bị lọc."""
         with self._lock:
