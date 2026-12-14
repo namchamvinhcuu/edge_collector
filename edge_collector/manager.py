@@ -188,6 +188,11 @@ class SourceManager:
             return SerialDriver(src_cfg, channels, emit, profile)
         raise ValueError("không hỗ trợ kind=%s" % kind)
 
+    def running_codes(self) -> set:
+        """Mã các nguồn có driver ĐANG chạy (apply_config chỉ warning khi một nguồn không lên,
+        nên đây là cách duy nhất để biết nguồn nào thật sự đã khởi động)."""
+        return set(self._drivers)
+
     async def shutdown(self) -> None:
         for code in list(self._drivers):
             await self._stop_source(code)

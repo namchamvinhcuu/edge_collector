@@ -1,0 +1,29 @@
+{
+  "sources": [
+    {
+      "code": "demo_sim",
+      "kind": "sim",
+      "serial": "SIM-01",
+      "channels": [
+        {"code": "temperature", "kind": "measure", "poll_ms": 1000},
+        {"code": "tag", "kind": "event"}
+      ]
+    },
+    {
+      "code": "plc_line1",
+      "kind": "modbus_tcp",
+      "endpoint": "192.168.1.50:502",
+      "unit_id": 1,
+      "poll_ms": 500,
+      "points": [
+        {"ch": "weight", "reg": "40001", "dtype": "f32"},
+        {"ch": "relay1", "reg": "40011", "dtype": "u16", "write": true}
+      ],
+      "channels": [
+        {"code": "weight", "kind": "measure"},
+        {"code": "relay1", "kind": "state"}
+      ],
+      "remote_write_channels": []
+    }
+  ]
+}

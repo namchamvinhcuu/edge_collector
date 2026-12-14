@@ -13,6 +13,7 @@ import random
 import time
 import uuid
 
+from .acm_config import AcmConfigWatcher
 from .acm_uplink import AcmUplink
 from .config import UPLINK_PROFILES, settings
 from .manager import SourceManager
@@ -105,6 +106,8 @@ class EdgeAgent:
         self.smt = SmtUplink(self.store) if settings.uplink_profile == "smt" else None
         # Profile acm (hub Odoo V2): cũng thay các vòng /pcm/api/v1/*, xem acm_uplink.py.
         self.acm = AcmUplink(self.store) if settings.uplink_profile == "acm" else None
+        # Nguồn đo khai báo CỤC BỘ (V2 không có config pull): file JSON -> manager.apply_config.
+        self.acm_config = AcmConfigWatcher(self.manager) if self.acm is not None else None
 
     # 29/09 (contract chốt với pcm_base): channel có must_send_every=False (không
     # phải counter/trigger/raw-forward - xem manager.channel_meta_for()) được phép
@@ -189,6 +192,7 @@ class EdgeAgent:
         if self.acm is not None:
             _logger.info("profile acm: tắt các vòng /pcm/api/v1/*, đường gửi hub V2")
             self._tasks = [asyncio.create_task(self._gc_loop())]
+            await self.acm_config.start()
             await self.acm.start()
             return
         self._tasks = [
@@ -208,6 +212,8 @@ class EdgeAgent:
         await asyncio.gather(*self._tasks, return_exceptions=True)
         if self.smt is not None:
             await self.smt.stop()
+        if self.acm_config is not None:
+            await self.acm_config.stop()
         if self.acm is not None:
             await self.acm.stop()
         await self.mqtt_consumer.stop()

@@ -21,7 +21,7 @@ import time
 from fastapi import APIRouter, Request
 from fastapi.responses import HTMLResponse, JSONResponse
 
-from .settings_api import _check_setup_auth
+from .settings_api import _check_setup_auth, _is_same_origin
 
 router = APIRouter()
 
@@ -41,6 +41,9 @@ async def ops_state(request: Request, since: int = 0):
     agent = request.app.state.agent
     c = agent.mqtt_consumer
     events = [e for e in list(c.traffic) if e["seq"] > since]
+    acm = None if getattr(agent, "acm", None) is None else agent.acm.view()
+    if acm is not None and getattr(agent, "acm_config", None) is not None:
+        acm["config"] = agent.acm_config.status()    # file nguồn cục bộ: trạng thái + lỗi, không nội dung
     return JSONResponse({
         "now": time.time(),
         "stats": c.stats,
@@ -51,8 +54,24 @@ async def ops_state(request: Request, since: int = 0):
         "outbox": agent.store.outbox_count(),
         # Profile acm: trạng thái đăng ký + mã kiểm tra (không có khóa). Sau cổng setup-auth;
         # name/note do Odoo đặt nên JS bên dưới chỉ dùng textContent.
-        "acm": None if getattr(agent, "acm", None) is None else agent.acm.view(),
+        "acm": acm,
     })
+
+
+@router.post("/ops/acm/reload")
+async def ops_acm_reload(request: Request):
+    """Nạp lại file nguồn đo cục bộ ngay (không chờ vòng poll 5 s). Cùng cổng Basic với /setup
+    + cùng kiểm tra same-origin như setup_post: đây là POST làm đổi cấu hình driver thiết bị."""
+    denied = _check_setup_auth(request)
+    if denied is not None:
+        return denied
+    if not _is_same_origin(request):
+        return JSONResponse({"ok": False, "error": "rejected: not same-origin"}, status_code=403)
+    watcher = getattr(request.app.state.agent, "acm_config", None)
+    if watcher is None:
+        return JSONResponse({"ok": False, "error": "profile acm không bật"}, status_code=409)
+    status = await watcher.reload_now()
+    return JSONResponse({"ok": status["state"] == "ok", "config": status})
 
 
 PAGE = """<!DOCTYPE html>
@@ -133,6 +152,9 @@ PAGE = """<!DOCTYPE html>
     <div class="cards" id="acmCards"></div>
     <p class="foot">Odoo V2: đọc <b>mã kiểm tra</b> cho admin Odoo, nó phải khớp với mã trên yêu cầu
        đang chờ trước khi họ duyệt edge này. <span id="acmNote"></span></p>
+    <p class="foot">File nguồn đo cục bộ tự nạp lại mỗi 5 giây.
+       <button type="button" onclick="reloadAcmConfig()">Nạp lại ngay</button>
+       <span id="acmCfgMsg"></span></p>
   </section>
 
   <div class="tabs" role="tablist">
@@ -248,7 +270,9 @@ function drawAcm(a) {
   var cards = document.getElementById('acmCards');
   cards.textContent = '';
   [['Trạng thái Odoo V2', a.state], ['Mã kiểm tra', a.check_code], ['Mã edge', a.code],
-   ['Tên', a.name], ['Lỗi gần nhất', a.error], ['Lần thử sau (giây)', a.next_attempt_s]
+   ['Tên', a.name], ['Lỗi gần nhất', a.error], ['Lần thử sau (giây)', a.next_attempt_s],
+   ['File nguồn', a.config ? a.config.state : ''], ['Số nguồn', a.config ? a.config.sources : ''],
+   ['Lỗi file nguồn', a.config ? a.config.error : '']
   ].forEach(function (x) {
     var card = document.createElement('div'), b = document.createElement('b'),
         sp = document.createElement('span');
@@ -259,6 +283,20 @@ function drawAcm(a) {
     cards.appendChild(card);
   });
   document.getElementById('acmNote').textContent = a.note || '';
+}
+
+function reloadAcmConfig() {
+  var msg = document.getElementById('acmCfgMsg');
+  msg.textContent = '…';
+  fetch('/ops/acm/reload', { method: 'POST', cache: 'no-store' })
+    .then(function (r) {
+      // 401/421 trả thân rỗng hoặc không phải JSON: báo mã HTTP thay vì "không gọi được edge".
+      return r.json().catch(function () { return { error: 'HTTP ' + r.status }; });
+    })
+    .then(function (j) {
+      msg.textContent = j.ok ? 'đã nạp' : ((j.config && j.config.error) || j.error || 'lỗi');
+    })
+    .catch(function () { msg.textContent = 'không gọi được edge'; });
 }
 
 function poll() {
