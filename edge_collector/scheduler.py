@@ -108,6 +108,7 @@ class EdgeAgent:
         self.acm = AcmUplink(self.store) if settings.uplink_profile == "acm" else None
         # Nguồn đo khai báo CỤC BỘ (V2 không có config pull): file JSON -> manager.apply_config.
         self.acm_config = AcmConfigWatcher(self.manager) if self.acm is not None else None
+        self._acm_observe_err = False
 
     # 29/09 (contract chốt với pcm_base): channel có must_send_every=False (không
     # phải counter/trigger/raw-forward - xem manager.channel_meta_for()) được phép
@@ -154,7 +155,15 @@ class EdgeAgent:
         if self.smt is not None:
             return    # profile smt: không có _flush_loop/_sender_loop của pcm
         if self.acm is not None:
-            return    # profile acm: chưa có đường gửi (acm_outbox - bước 11); chỉ ghi history
+            # profile acm: node ảo được ghi nhận ở đây (đường nhanh, không chạm SQLite); chưa có
+            # đường gửi số đo (acm_outbox - bước 11), chỉ history.
+            try:
+                self.acm.nodes.observe(serial, ch)
+            except Exception:                                        # noqa: BLE001
+                if not self._acm_observe_err:
+                    self._acm_observe_err = True       # log MỘT lần: đường nóng ~1 lần/lần đọc
+                    _logger.exception("profile acm: lỗi ghi nhận node %r", serial)
+            return
         if self._should_skip_duplicate(serial, ch, v, s, q, stable):
             return
         item = {"ch": ch, "v": v, "s": s, "q": int(q or 0), "stable": stable}

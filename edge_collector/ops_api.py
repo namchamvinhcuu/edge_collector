@@ -44,6 +44,8 @@ async def ops_state(request: Request, since: int = 0):
     acm = None if getattr(agent, "acm", None) is None else agent.acm.view()
     if acm is not None and getattr(agent, "acm_config", None) is not None:
         acm["config"] = agent.acm_config.status()    # file nguồn cục bộ: trạng thái + lỗi, không nội dung
+    if acm is not None:
+        acm["nodes"] = agent.acm.nodes_view()        # node ảo + câu trả lời /nodes; không có bí mật
     return JSONResponse({
         "now": time.time(),
         "stats": c.stats,
@@ -155,6 +157,16 @@ PAGE = """<!DOCTYPE html>
     <p class="foot">File nguồn đo cục bộ tự nạp lại mỗi 5 giây.
        <button type="button" onclick="reloadAcmConfig()">Nạp lại ngay</button>
        <span id="acmCfgMsg"></span></p>
+    <div class="cards" id="acmNodeCards"></div>
+    <div class="logbox" style="margin-top:12px; max-height:40vh">
+      <table>
+        <thead><tr><th>Node</th><th>Tên gửi Odoo</th><th>Trạng thái</th><th>Odoo trả</th>
+          <th>Kênh</th><th>Kênh đã đổi tên</th></tr></thead>
+        <tbody id="acmNodes"></tbody>
+      </table>
+    </div>
+    <p class="foot">Node ảo = mỗi serial thấy trong số đo. <b>refused</b>/<b>claim</b>: serial đã
+       thuộc edge khác hoặc node bị từ chối ở Odoo — xử lý trong Odoo; tên đã gửi không đổi.</p>
   </section>
 
   <div class="tabs" role="tablist">
@@ -283,6 +295,38 @@ function drawAcm(a) {
     cards.appendChild(card);
   });
   document.getElementById('acmNote').textContent = a.note || '';
+  showNodes(a.nodes);
+}
+
+function showNodes(n) {
+  var cards = document.getElementById('acmNodeCards'), body = document.getElementById('acmNodes');
+  cards.textContent = ''; body.textContent = '';
+  if (!n) return;
+  var an = n.announce || {};
+  [['Announce node', an.state], ['Lỗi announce', an.error], ['Số node', n.total],
+   ['Số kênh', n.channels], ['Node bị bỏ (vượt trần)', n.dropped_nodes],
+   ['Kênh bị bỏ (vượt trần)', n.dropped_channels], ['Tên sai quy tắc (bỏ)', n.invalid],
+   ['Lỗi đọc node đã lưu', n.load_error ? 'có' : '']
+  ].forEach(function (x) {
+    var card = document.createElement('div'), b = document.createElement('b'),
+        sp = document.createElement('span');
+    card.className = 'card';
+    b.textContent = (x[1] === '' || x[1] === null || x[1] === undefined) ? '-' : String(x[1]);
+    sp.textContent = x[0];
+    card.appendChild(b); card.appendChild(sp);
+    cards.appendChild(card);
+  });
+  (n.items || []).forEach(function (it) {
+    var tr = document.createElement('tr');
+    [it.serial, it.acm_serial, it.state, it.answer, it.channels,
+     (it.renamed || []).map(function (p) { return p[0] + ' \\u2192 ' + p[1]; }).join(', ')
+    ].forEach(function (v) {
+      var td = document.createElement('td');
+      td.textContent = (v === '' || v === null || v === undefined) ? '-' : String(v);
+      tr.appendChild(td);
+    });
+    body.appendChild(tr);
+  });
 }
 
 function reloadAcmConfig() {

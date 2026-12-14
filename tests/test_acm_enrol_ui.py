@@ -171,8 +171,10 @@ async def test_ops_state_carries_the_view_dict_for_acm(make_rig):
     assert resp.headers["content-type"].startswith("application/json")
     body = dict(resp.json()["acm"])
     cfg_status = body.pop("config")                         # local sources file status (step 9)
+    nodes_view = body.pop("nodes")                          # virtual nodes + announce (step 10)
     assert body == rig.up.view()
     assert set(cfg_status) == {"state", "error", "sources", "rev", "last_ok_ts"}
+    assert nodes_view == rig.up.nodes_view()
     assert resp.json()["acm"]["name"] == XSS_NAME           # raw in JSON; the page uses textContent
     assert resp.json()["acm"]["check_code"] == rig.up.identity.check_code
 

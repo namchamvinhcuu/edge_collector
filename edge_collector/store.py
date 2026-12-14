@@ -57,6 +57,23 @@ CREATE TABLE IF NOT EXISTS smt_quarantine (
     reason TEXT NOT NULL,
     created_at REAL NOT NULL
 );
+CREATE TABLE IF NOT EXISTS acm_nodes (
+    serial TEXT PRIMARY KEY,
+    acm_serial TEXT NOT NULL DEFAULT '',
+    state TEXT NOT NULL DEFAULT 'pending',
+    answer TEXT NOT NULL DEFAULT '',
+    answer_ts REAL NOT NULL DEFAULT 0,
+    first_seen REAL NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS ix_acm_nodes_acm_serial
+    ON acm_nodes(acm_serial) WHERE acm_serial <> '';
+CREATE TABLE IF NOT EXISTS acm_chmap (
+    serial TEXT NOT NULL,
+    edge_ch TEXT NOT NULL,
+    acm_ch TEXT NOT NULL,
+    PRIMARY KEY (serial, edge_ch),
+    UNIQUE (serial, acm_ch)
+);
 """
 
 # seq_counter dùng chung với measurements - khóa riêng cho sự kiện SMT (một
@@ -205,6 +222,38 @@ class Store:
 
     def outbox_count(self) -> int:
         return self._outbox_count
+
+    # ------------------------------------------------------------------
+    # acm_nodes / acm_chmap — node ảo + ánh xạ kênh của profile acm (acm_nodes.py).
+    # Người gọi PHẢI lọc chuỗi tới từ mạng trước (lone surrogate làm executemany ném
+    # UnicodeEncodeError - cả lô hỏng mãi).
+    # ------------------------------------------------------------------
+    def acm_nodes_load(self) -> tuple:
+        with self._lock:
+            nodes = self._cx.execute(
+                "SELECT serial, acm_serial, state, answer, answer_ts, first_seen "
+                "FROM acm_nodes").fetchall()
+            chmap = self._cx.execute(
+                "SELECT serial, edge_ch, acm_ch FROM acm_chmap").fetchall()
+        return nodes, chmap
+
+    def acm_nodes_save(self, nodes: Iterable[tuple], chmap: Iterable[tuple]) -> None:
+        """Ghi node (serial, acm_serial, state, answer, answer_ts, first_seen) và dòng ánh xạ
+        (serial, edge_ch, acm_ch) trong MỘT giao dịch."""
+        with self._lock:
+            try:
+                self._cx.executemany(
+                    "INSERT INTO acm_nodes(serial, acm_serial, state, answer, answer_ts, "
+                    "first_seen) VALUES(?,?,?,?,?,?) ON CONFLICT(serial) DO UPDATE SET "
+                    "acm_serial=excluded.acm_serial, state=excluded.state, "
+                    "answer=excluded.answer, answer_ts=excluded.answer_ts", nodes)
+                self._cx.executemany(
+                    "INSERT OR IGNORE INTO acm_chmap(serial, edge_ch, acm_ch) VALUES(?,?,?)",
+                    chmap)
+                self._cx.commit()
+            except Exception:
+                self._cx.rollback()
+                raise
 
     # ------------------------------------------------------------------
     # smt_outbox — sự kiện SMT chờ gửi /smt/api/v1/events (smt_uplink.py).

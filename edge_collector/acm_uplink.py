@@ -31,9 +31,10 @@ import random
 import time
 from typing import Callable, Optional
 
-from .acm_client import (ERR_HUB_URL, KIND_CONFIG, KIND_OK, KIND_REFUSED, KIND_TRANSIENT,
-                         KIND_UNKNOWN, AcmClient, AcmStatus)
+from .acm_client import (ERR_HUB_URL, KIND_CONFIG, KIND_FAILED, KIND_OK, KIND_REFUSED,
+                         KIND_TRANSIENT, KIND_UNKNOWN, AcmClient, AcmResult, AcmStatus)
 from .acm_identity import CODE_HINT_RE, AcmIdentity, load_or_create_identity
+from .acm_nodes import Announce, AcmNodes
 from .config import normalize_acm_url, normalize_hub_url, settings
 from .store import Store
 
@@ -74,6 +75,18 @@ LOOP_ERROR_SLEEP_S = 60.0                # vòng lặp tự bắt lỗi bất ng
 LOOP_MIN_SLEEP_S = 1.0                   # sàn mọi lần ngủ của vòng (phòng thủ chiều sâu)
 _TEXT_MAX = 200
 _COUNTER_MAX = 60                        # kẹp bộ đếm đọc từ kv (2**60 vẫn là số hữu hạn)
+ANNOUNCE_CHECK_S = 10.0                  # vòng announce: chờ việc mới (node/kênh mới, chưa active)
+ANNOUNCE_RESEND_S = 600.0                # gửi lại danh sách dù không đổi (digest)
+ANNOUNCE_STOPPED_S = 3600.0              # /nodes 404 = Odoo không hỗ trợ: dừng (chỉ còn ngủ)
+# Odoo giới hạn 50 node/lần nhưng chính nó ghi chú "edge gửi 20" (mỗi node có thể kéo tới 64
+# pcm.channel + 1 savepoint; 50 node trong một request dễ vượt read timeout 30 s của client).
+ANNOUNCE_BATCH = 20
+
+
+def _sane_delay(delay) -> float:
+    if not isinstance(delay, (int, float)) or not math.isfinite(delay):
+        delay = LOOP_ERROR_SLEEP_S
+    return max(LOOP_MIN_SLEEP_S, float(delay))   # <= 0 không được làm vòng quay vòng
 
 
 def _clean(value) -> str:
@@ -134,6 +147,16 @@ class AcmUplink:
         self._pending_polls = 0
         self._next_attempt_ts = 0.0
         self._persisted: Optional[dict] = None
+        # --- node ảo + announce /nodes (bước 10): trạng thái chỉ trong bộ nhớ ---
+        self.nodes = AcmNodes(store, clock=clock)
+        self._nodes_task: Optional[asyncio.Task] = None
+        self._ann_digest = ""
+        self._ann_last_ok_ts = 0.0
+        self._ann_error = ""
+        self._ann_fails = 0
+        self._ann_failed_streak = 0
+        self._ann_unsupported = False
+        self._ann_exc_logged: set = set()
 
     # ------------------------------------------------------------------
     # vòng đời
@@ -162,15 +185,23 @@ class AcmUplink:
         self._stopping.clear()
         self._task = asyncio.create_task(self._enrol_loop())
         self._task.add_done_callback(self._on_loop_done)
+        self._nodes_task = asyncio.create_task(self._announce_loop())
+        self._nodes_task.add_done_callback(self._on_nodes_loop_done)
         _logger.info("profile acm: định danh sẵn sàng, mã kiểm tra %s, trạng thái %s",
                      identity.check_code, self._state)
 
     async def stop(self) -> None:
         self._stopping.set()
         task, self._task = self._task, None
-        if task is not None:
-            task.cancel()
-            await asyncio.gather(task, return_exceptions=True)
+        nodes_task, self._nodes_task = self._nodes_task, None
+        # Huỷ CẢ HAI trước rồi mới chờ: chờ từng cái một cho vòng kia kịp thoát "bình thường" (vì
+        # _stopping đã bật) và bị _on_*_loop_done log lỗi giả.
+        pending = [t for t in (task, nodes_task) if t is not None]
+        for t in pending:
+            t.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+        self.nodes.flush()                # node/kênh vừa thấy, chưa kịp ghi
         client, self.client = self.client, None
         if client is None:
             return
@@ -185,6 +216,13 @@ class AcmUplink:
             return
         exc = task.exception()
         _logger.error("profile acm: vòng đăng ký đã dừng bất thường%s",
+                      (": %s" % type(exc).__name__) if exc is not None else "")
+
+    def _on_nodes_loop_done(self, task: "asyncio.Task") -> None:
+        if task.cancelled():
+            return
+        exc = task.exception()
+        _logger.error("profile acm: vòng announce node đã dừng bất thường%s",
                       (": %s" % type(exc).__name__) if exc is not None else "")
 
     # ------------------------------------------------------------------
@@ -251,14 +289,123 @@ class AcmUplink:
             await self._wait(delay)
 
     async def _wait(self, delay: float) -> None:
-        if not isinstance(delay, (int, float)) or not math.isfinite(delay):
-            delay = LOOP_ERROR_SLEEP_S
-        delay = max(LOOP_MIN_SLEEP_S, float(delay))   # step() trả <= 0 không được làm vòng quay vòng
+        delay = _sane_delay(delay)       # step() trả <= 0 không được làm vòng quay vòng
         self._next_attempt_ts = self._clock() + delay
+        await self._nap(delay)
+
+    async def _nap(self, delay: float) -> None:
         try:
-            await asyncio.wait_for(self._stopping.wait(), timeout=delay)
+            await asyncio.wait_for(self._stopping.wait(), timeout=_sane_delay(delay))
         except asyncio.TimeoutError:
             pass
+
+    # ------------------------------------------------------------------
+    # announce node (POST /pcm/v2/edge/nodes) - chỉ khi edge active
+    # ------------------------------------------------------------------
+    async def _announce_loop(self) -> None:
+        while not self._stopping.is_set():
+            try:
+                delay = await self.announce_step()
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:                                   # noqa: BLE001
+                name = type(e).__name__
+                if name not in self._ann_exc_logged:      # traceback MỘT lần cho mỗi loại lỗi
+                    self._ann_exc_logged.add(name)
+                    _logger.exception("profile acm: lỗi bất ngờ ở vòng announce node")
+                self._set_ann_error("internal: %s" % name)
+                delay = LOOP_ERROR_SLEEP_S
+            await self._nap(delay)
+
+    async def announce_step(self) -> float:
+        """Một lần lặp của vòng announce; trả số giây phải ngủ trước lần sau."""
+        client, identity = self.client, self.identity
+        if client is None or identity is None:
+            return LOOP_ERROR_SLEEP_S
+        if self._ann_unsupported:
+            return ANNOUNCE_STOPPED_S
+        if self._state != STATE_ACTIVE:
+            self.nodes.flush()            # node/kênh mới vẫn được ghi bền khi chưa active
+            return ANNOUNCE_CHECK_S
+        prepared = self.nodes.prepare()
+        if prepared is None:
+            self._set_ann_error("nodes: not ready")
+            return LOOP_ERROR_SLEEP_S
+        if not prepared.entries:
+            return ANNOUNCE_CHECK_S       # không có node thì không gửi: Odoo sẽ coi mọi node là "missing"
+        now = self._clock()
+        if prepared.digest == self._ann_digest and 0 <= now - self._ann_last_ok_ts < ANNOUNCE_RESEND_S:
+            return ANNOUNCE_CHECK_S
+        return await self._announce(client, identity, prepared, now)
+
+    async def _announce(self, client: AcmClient, identity: AcmIdentity, prepared: Announce,
+                        now: float) -> float:
+        """Gửi theo lô ANNOUNCE_BATCH (20) node, MỖI lô kèm đủ `serials[]`. Chỉ khi cả danh sách thành công
+        mới ghi digest (lỗi giữa chừng -> lần sau gửi lại cả danh sách; Odoo idempotent)."""
+        answers: dict = {}
+        entries = prepared.entries
+        for start in range(0, len(entries), ANNOUNCE_BATCH):
+            chunk = entries[start:start + ANNOUNCE_BATCH]
+            result = await client.nodes(identity, prepared.serials, chunk)
+            if result.kind == KIND_OK:
+                got = result.data.get("result") if isinstance(result.data, dict) else None
+                if isinstance(got, dict):
+                    sent = {e["serial"] for e in chunk}
+                    answers.update({s: w for s, w in got.items()
+                                    if s in sent and isinstance(w, str)})
+                    continue
+                result = AcmResult(KIND_FAILED, error="bad nodes answer")
+            self.nodes.record_answers(answers)
+            return self._announce_failed(result)
+        self.nodes.record_answers(answers)
+        self._ann_digest = prepared.digest
+        self._ann_last_ok_ts = now
+        self._ann_fails = self._ann_failed_streak = 0
+        self._set_ann_error("")
+        return ANNOUNCE_CHECK_S
+
+    def _announce_failed(self, result: AcmResult) -> float:
+        self._set_ann_error(result.error)
+        if result.status_code == 404:
+            # Odoo không có route /nodes (bản cũ): dừng, không gọi dồn (kế hoạch: 404 = stop).
+            self._ann_unsupported = True
+            _logger.warning("profile acm: Odoo không có /pcm/v2/edge/nodes (404) - dừng announce node")
+            return ANNOUNCE_STOPPED_S
+        if result.kind == KIND_TRANSIENT:
+            self._ann_fails = min(self._ann_fails + 1, _COUNTER_MAX)
+            base = min(POLL_ERROR_CAP_S, POLL_ERROR_BASE_S * (2.0 ** (self._ann_fails - 1)))
+            return max(result.retry_after_s, base * self._rand(*_BACKOFF_JITTER))
+        if result.kind == KIND_CONFIG:
+            return CONFIG_RECHECK_S
+        if result.kind in (KIND_REFUSED, KIND_UNKNOWN):
+            # "not active"/"unknown": vòng đăng ký sẽ đổi trạng thái; ở đây chỉ thăm dò chậm.
+            return POLL_TERMINAL_S * self._rand(*_POLL_JITTER)
+        self._ann_failed_streak = min(self._ann_failed_streak + 1, _COUNTER_MAX)
+        base = min(FAILED_CAP_S, FAILED_BASE_S * (2.0 ** (self._ann_failed_streak - 1)))
+        return base * self._rand(*_BACKOFF_JITTER)
+
+    def _set_ann_error(self, error: str) -> None:
+        if error and error != self._ann_error:
+            _logger.warning("profile acm: announce node: %s", error)   # mã ngắn cố định
+        self._ann_error = error
+
+    def nodes_view(self) -> dict:
+        """Cho /ops (sau cổng setup-auth): node ảo + trạng thái announce. Không có bí mật; tên
+        node/kênh đến từ mạng -> người hiển thị phải escape."""
+        if self._ann_unsupported:
+            state = "unsupported"
+        elif self._state != STATE_ACTIVE:
+            state = "waiting"
+        elif self._ann_error:
+            state = "error"
+        elif self._ann_last_ok_ts:
+            state = "ok"
+        else:
+            state = "idle"
+        view = self.nodes.view()
+        view["announce"] = {"state": state, "error": self._ann_error,
+                            "last_ok_ts": self._ann_last_ok_ts}
+        return view
 
     async def step(self) -> float:
         """Một lần lặp; trả số giây phải ngủ trước lần sau."""
