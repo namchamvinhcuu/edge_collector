@@ -172,7 +172,11 @@ async def test_ops_state_carries_the_view_dict_for_acm(make_rig):
     body = dict(resp.json()["acm"])
     cfg_status = body.pop("config")                         # local sources file status (step 9)
     nodes_view = body.pop("nodes")                          # virtual nodes + announce (step 10)
+    outbox = body.pop("outbox")                             # measurement rows waiting (step 11)
     assert body == rig.up.view()
+    assert outbox == rig.agent.acm_rows.view()
+    assert set(outbox) == {"batches", "rows", "bytes", "dropped", "oldest_age_s", "pending",
+                           "error", "discarded"}
     assert set(cfg_status) == {"state", "error", "sources", "rev", "last_ok_ts"}
     assert nodes_view == rig.up.nodes_view()
     assert resp.json()["acm"]["name"] == XSS_NAME           # raw in JSON; the page uses textContent

@@ -74,6 +74,13 @@ CREATE TABLE IF NOT EXISTS acm_chmap (
     PRIMARY KEY (serial, edge_ch),
     UNIQUE (serial, acm_ch)
 );
+CREATE TABLE IF NOT EXISTS acm_outbox (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    payload TEXT NOT NULL,
+    n_rows INTEGER NOT NULL,
+    bytes INTEGER NOT NULL,
+    created_at REAL NOT NULL
+);
 """
 
 # seq_counter dùng chung với measurements - khóa riêng cho sự kiện SMT (một
@@ -86,6 +93,12 @@ _OUTBOX_DROPPED_KEY = "outbox_dropped"
 # hành hạ trần xuống thấp trên một backlog lớn (các push sau tiếp tục bỏ cho
 # tới khi hội tụ về trần).
 OUTBOX_DROP_CHUNK = 5000
+
+# Outbox acm: số HÀNG ĐO (readings, không phải lô) đã bỏ vì trần EDGE_ACM_OUTBOX_MAX_ROWS.
+_ACM_DROPPED_KEY = "acm_outbox_dropped"
+# Bộ đếm seq theo node Odoo dùng chung bảng seq_counter, khoá "acm:<serial Odoo>".
+_ACM_SEQ_PREFIX = "acm:"
+ACM_SEQ_MAX = 2 ** 31 - 1      # cột seq của Odoo là int4
 
 
 class Store:
@@ -108,6 +121,16 @@ class Store:
             self._outbox_dropped = max(int(json.loads(row[0])), 0) if row else 0
         except (TypeError, ValueError, OverflowError):   # kv hỏng tay: Infinity/1e400
             self._outbox_dropped = 0
+        # Outbox acm: đếm lô / hàng đo / byte trong RAM (quét 1 lần lúc mở) + số hàng đã bỏ.
+        self._acm_batches, self._acm_rows, self._acm_bytes = self._cx.execute(
+            "SELECT COUNT(*), COALESCE(SUM(n_rows), 0), COALESCE(SUM(bytes), 0) "
+            "FROM acm_outbox").fetchone()
+        row = self._cx.execute(
+            "SELECT value FROM kv WHERE key=?", (_ACM_DROPPED_KEY,)).fetchone()
+        try:
+            self._acm_dropped = max(int(json.loads(row[0])), 0) if row else 0
+        except (TypeError, ValueError, OverflowError):
+            self._acm_dropped = 0
 
     # ------------------------------------------------------------------
     # kv — api_key, config_rev đã áp dụng, boot_id, config cache...
@@ -254,6 +277,159 @@ class Store:
             except Exception:
                 self._cx.rollback()
                 raise
+
+    # ------------------------------------------------------------------
+    # acm_outbox — lô hàng đo `_rec` (mỗi dòng = MỘT tin <= 4000 hàng / 400 KB), xoá khi có
+    # PUBACK (bước 12). Durable-first: hàng chỉ rời RAM khi đã nằm ở đây.
+    # ------------------------------------------------------------------
+    def acm_seq_reserve(self, counts: dict) -> dict:
+        """Cấp `counts[node]` số seq liên tiếp cho mỗi node Odoo trong MỘT giao dịch; trả
+        {node: giá trị bộ đếm TRƯỚC khi cấp} (số thứ i của node = ((last + i - 1) % MAX) + 1).
+        Bộ đếm được ghi bền TRƯỚC khi hàng dùng nó vào outbox: crash giữa chừng chỉ để lại
+        khoảng trống (vô hại), không bao giờ cấp lại một seq đã dùng. Vòng 1..2^31-1."""
+        out = {}
+        with self._lock:
+            try:
+                for node, n in counts.items():
+                    if n < 1:
+                        continue
+                    key = _ACM_SEQ_PREFIX + node
+                    row = self._cx.execute(
+                        "SELECT seq FROM seq_counter WHERE serial=?", (key,)).fetchone()
+                    last = row[0] if row and isinstance(row[0], int) else 0
+                    if not 0 <= last <= ACM_SEQ_MAX:      # hàng bị sửa tay: bắt đầu lại từ 0
+                        last = 0
+                    new_last = ((last + n - 1) % ACM_SEQ_MAX) + 1
+                    self._cx.execute(
+                        "INSERT INTO seq_counter(serial, seq) VALUES(?,?) "
+                        "ON CONFLICT(serial) DO UPDATE SET seq=excluded.seq", (key, new_last))
+                    out[node] = last
+                self._cx.commit()
+            except Exception:
+                self._cx.rollback()
+                raise
+        return out
+
+    def acm_outbox_push(self, batches: list, max_rows: int = 0) -> int:
+        """Ghi các lô [(payload_json, n_rows, bytes)] trong MỘT giao dịch. max_rows > 0: giữ tổng
+        HÀNG ĐO <= max_rows bằng cách bỏ nguyên lô CŨ NHẤT (không bao giờ bỏ lô vừa ghi), cộng
+        số hàng bỏ vào bộ đếm bền `acm_outbox_dropped`; 0 = không giới hạn. Trả số hàng đã bỏ."""
+        if not batches:
+            return 0
+        now = time.time()
+        with self._lock:
+            try:
+                ids = []
+                added_rows = added_bytes = 0
+                for payload, n_rows, size in batches:
+                    cur = self._cx.execute(
+                        "INSERT INTO acm_outbox(payload, n_rows, bytes, created_at) VALUES(?,?,?,?)",
+                        (payload, n_rows, size, now))
+                    ids.append(cur.lastrowid)
+                    added_rows += n_rows
+                    added_bytes += size
+                dropped_rows = dropped_batches = dropped_bytes = 0
+                excess = self._acm_rows + added_rows - max_rows if max_rows > 0 else 0
+                if excess > 0:
+                    marks = ",".join("?" * len(ids))
+                    old = self._cx.execute(
+                        "SELECT id, n_rows, bytes FROM acm_outbox WHERE id NOT IN (%s) "
+                        "ORDER BY id ASC LIMIT ?" % marks, (*ids, OUTBOX_DROP_CHUNK)).fetchall()
+                    victims = []
+                    for row_id, n_rows, size in old:
+                        if dropped_rows >= excess:
+                            break
+                        victims.append(row_id)
+                        dropped_rows += n_rows
+                        dropped_bytes += size
+                    if victims:
+                        self._cx.executemany("DELETE FROM acm_outbox WHERE id=?",
+                                             [(v,) for v in victims])
+                        dropped_batches = len(victims)
+                        # SQL thô: kv_set() lấy lại _lock (không reentrant) -> deadlock.
+                        self._cx.execute(
+                            "INSERT INTO kv(key, value) VALUES(?,?) "
+                            "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                            (_ACM_DROPPED_KEY, str(self._acm_dropped + dropped_rows)))
+                self._cx.commit()
+            except Exception:
+                self._cx.rollback()
+                raise
+            self._acm_batches += len(batches) - dropped_batches
+            self._acm_rows += added_rows - dropped_rows
+            self._acm_bytes += added_bytes - dropped_bytes
+            self._acm_dropped += dropped_rows
+            return dropped_rows
+
+    def acm_outbox_oldest(self, max_rows: int, max_bytes: int) -> list:
+        """Các lô CŨ NHẤT còn lại, tối thiểu một: dừng trước lô làm tổng vượt max_rows/max_bytes.
+        Mỗi phần tử {"id","n_rows","bytes","rows"} (rows = danh sách dict đã giải mã). Lô hỏng
+        (JSON hỏng / không phải mảng - sửa tay, lỗi đĩa) bị xoá và tính vào số hàng bỏ để không
+        bao giờ chặn cả hàng đợi."""
+        out, rows_total, bytes_total = [], 0, 0
+        with self._lock:
+            cur = self._cx.execute(
+                "SELECT id, payload, n_rows, bytes FROM acm_outbox ORDER BY id ASC LIMIT 64")
+            for row_id, payload, n_rows, size in cur.fetchall():
+                if out and (rows_total + n_rows > max_rows or bytes_total + size > max_bytes):
+                    break
+                try:
+                    rows = json.loads(payload)
+                    if not isinstance(rows, list):
+                        raise ValueError("not an array")
+                except ValueError:
+                    self._acm_forget_locked(row_id, n_rows, size)
+                    continue
+                out.append({"id": row_id, "n_rows": n_rows, "bytes": size, "rows": rows})
+                rows_total += n_rows
+                bytes_total += size
+        return out
+
+    def _acm_forget_locked(self, row_id: int, n_rows: int, size: int) -> None:
+        """Xoá một lô hỏng, tính vào số hàng bỏ (giữ _lock)."""
+        try:
+            self._cx.execute("DELETE FROM acm_outbox WHERE id=?", (row_id,))
+            self._cx.execute(
+                "INSERT INTO kv(key, value) VALUES(?,?) "
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                (_ACM_DROPPED_KEY, str(self._acm_dropped + n_rows)))
+            self._cx.commit()
+        except Exception:
+            self._cx.rollback()
+            raise
+        self._acm_batches -= 1
+        self._acm_rows -= n_rows
+        self._acm_bytes -= size
+        self._acm_dropped += n_rows
+
+    def acm_outbox_delete(self, ids: Iterable[int]) -> None:
+        """Xoá các lô đã được hub PUBACK (hoặc đã lọc hết). Chỉ trừ bộ đếm cho dòng THỰC SỰ xoá
+        (dòng đã bị trần bỏ trước đó thì không trừ lần hai)."""
+        ids = list(ids)
+        if not ids:
+            return
+        with self._lock:
+            try:
+                marks = ",".join("?" * len(ids))
+                gone = self._cx.execute(
+                    "SELECT COUNT(*), COALESCE(SUM(n_rows), 0), COALESCE(SUM(bytes), 0) "
+                    "FROM acm_outbox WHERE id IN (%s)" % marks, ids).fetchone()
+                self._cx.execute("DELETE FROM acm_outbox WHERE id IN (%s)" % marks, ids)
+                self._cx.commit()
+            except Exception:
+                self._cx.rollback()
+                raise
+            self._acm_batches -= gone[0]
+            self._acm_rows -= gone[1]
+            self._acm_bytes -= gone[2]
+
+    def acm_outbox_stats(self) -> dict:
+        with self._lock:
+            row = self._cx.execute(
+                "SELECT created_at FROM acm_outbox ORDER BY id ASC LIMIT 1").fetchone()
+        return {"batches": self._acm_batches, "rows": self._acm_rows,
+                "bytes": self._acm_bytes, "dropped": self._acm_dropped,
+                "oldest_age_s": max(time.time() - row[0], 0.0) if row else None}
 
     # ------------------------------------------------------------------
     # smt_outbox — sự kiện SMT chờ gửi /smt/api/v1/events (smt_uplink.py).

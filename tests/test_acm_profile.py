@@ -151,7 +151,10 @@ async def test_profile_acm_starts_only_gc_loop_and_drives_acm_lifecycle(tmp_path
     try:
         await asyncio.sleep(0.1)
         assert started == ["_gc_loop"]
-        assert len(agent._tasks) == 1
+        # step 11: the acm row flush loop (RAM -> acm_outbox) is the second, REAL task; it makes
+        # no pcm call (checked below with odoo_calls / wire)
+        assert len(agent._tasks) == 2
+        assert [t.get_coro().__name__ for t in agent._tasks] == ["loop", "_acm_flush_loop"]
         assert events == ["acm.start"]
     finally:
         await agent.stop()
@@ -170,7 +173,8 @@ async def test_profile_acm_real_loops_make_zero_pcm_calls(tmp_path, monkeypatch)
     try:
         await asyncio.sleep(0.3)
         names = [t.get_coro().__name__ for t in agent._tasks]
-        assert names == ["_gc_loop"]
+        # step 11 added _acm_flush_loop (acm_outbox writer, no network); no pcm loop is created
+        assert names == ["_gc_loop", "_acm_flush_loop"]
     finally:
         await agent.stop()
 

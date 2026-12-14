@@ -14,6 +14,7 @@ import time
 import uuid
 
 from .acm_config import AcmConfigWatcher
+from .acm_rows import FLUSH_S as ACM_FLUSH_S, AcmRows
 from .acm_uplink import AcmUplink
 from .config import UPLINK_PROFILES, settings
 from .manager import SourceManager
@@ -108,7 +109,10 @@ class EdgeAgent:
         self.acm = AcmUplink(self.store) if settings.uplink_profile == "acm" else None
         # Nguồn đo khai báo CỤC BỘ (V2 không có config pull): file JSON -> manager.apply_config.
         self.acm_config = AcmConfigWatcher(self.manager) if self.acm is not None else None
+        # Hàng đo `_rec` của profile acm: RAM -> acm_outbox bền mỗi ACM_FLUSH_S (bước 11).
+        self.acm_rows = AcmRows(self.store, self.acm.nodes) if self.acm is not None else None
         self._acm_observe_err = False
+        self._acm_flush_err_classes: set = set()
 
     # 29/09 (contract chốt với pcm_base): channel có must_send_every=False (không
     # phải counter/trigger/raw-forward - xem manager.channel_meta_for()) được phép
@@ -155,10 +159,12 @@ class EdgeAgent:
         if self.smt is not None:
             return    # profile smt: không có _flush_loop/_sender_loop của pcm
         if self.acm is not None:
-            # profile acm: node ảo được ghi nhận ở đây (đường nhanh, không chạm SQLite); chưa có
-            # đường gửi số đo (acm_outbox - bước 11), chỉ history.
+            # profile acm: node ảo được ghi nhận rồi hàng đo vào RAM (đường nhanh, không chạm
+            # SQLite); vòng _acm_flush_loop ghi bền vào acm_outbox. Node sai tên / vượt trần bị
+            # observe() bỏ -> add() bỏ qua, chỉ còn history (D18).
             try:
                 self.acm.nodes.observe(serial, ch)
+                self.acm_rows.add(serial, ch, v, s, q, ts)
             except Exception:                                        # noqa: BLE001
                 if not self._acm_observe_err:
                     self._acm_observe_err = True       # log MỘT lần: đường nóng ~1 lần/lần đọc
@@ -200,7 +206,8 @@ class EdgeAgent:
             return
         if self.acm is not None:
             _logger.info("profile acm: tắt các vòng /pcm/api/v1/*, đường gửi hub V2")
-            self._tasks = [asyncio.create_task(self._gc_loop())]
+            self._tasks = [asyncio.create_task(self._gc_loop()),
+                           asyncio.create_task(self._acm_flush_loop())]
             await self.acm_config.start()
             await self.acm.start()
             return
@@ -219,14 +226,29 @@ class EdgeAgent:
         for t in self._tasks:
             t.cancel()
         await asyncio.gather(*self._tasks, return_exceptions=True)
-        if self.smt is not None:
-            await self.smt.stop()
-        if self.acm_config is not None:
-            await self.acm_config.stop()
-        if self.acm is not None:
-            await self.acm.stop()
-        await self.mqtt_consumer.stop()
-        await self.manager.shutdown()
+        try:
+            if self.smt is not None:
+                await self.smt.stop()
+            if self.acm_config is not None:
+                await self.acm_config.stop()
+            if self.acm is not None:
+                await self.acm.stop()
+            await self.mqtt_consumer.stop()
+            await self.manager.shutdown()
+        finally:
+            if self.acm_rows is not None:
+                # Lần flush cuối, SAU khi driver + MQTT consumer đã dừng (chúng còn gọi _on_value
+                # trong lúc các await ở trên chạy), và trong `finally`: một lần dừng lỗi giữa chừng
+                # cũng không làm mất hàng đo còn trong RAM. sleep(0): cho các callback
+                # call_soon_threadsafe của paho (đã xếp hàng, chưa chạy) chạy xong; force: bỏ qua cổng
+                # lùi nhịp; lặp (<= 5 lần) vì một lần flush lấy tối đa FLUSH_MAX_READINGS.
+                try:
+                    await asyncio.sleep(0)
+                    for _ in range(5):
+                        if not self.acm_rows.backlog() or not self.acm_rows.flush(force=True):
+                            break
+                except Exception:                                    # noqa: BLE001
+                    _logger.exception("profile acm: flush cuối khi dừng thất bại")
         await self.odoo.aclose()
 
     # ------------------------------------------------------------------
@@ -458,6 +480,21 @@ class EdgeAgent:
                 # sensor của Nam).
                 _logger.exception("lỗi trong sender_loop")
             await asyncio.sleep(0.02 if sent_any else 1.0)
+
+    async def _acm_flush_loop(self):
+        """Profile acm: RAM -> acm_outbox mỗi ACM_FLUSH_S. Lỗi không lường trước KHÔNG được giết vòng
+        (hàng sẽ dồn RAM đến PENDING_MAX): log traceback một lần cho mỗi loại ngoại lệ."""
+        while not self._stopping.is_set():
+            try:
+                self.acm_rows.flush()
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:                                 # noqa: BLE001
+                name = type(exc).__name__
+                if name not in self._acm_flush_err_classes:
+                    self._acm_flush_err_classes.add(name)
+                    _logger.exception("profile acm: lỗi không lường trước trong vòng flush hàng đo")
+            await asyncio.sleep(ACM_FLUSH_S)
 
     async def _heartbeat_loop(self):
         while not self._stopping.is_set():

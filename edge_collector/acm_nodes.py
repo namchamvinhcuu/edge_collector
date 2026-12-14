@@ -48,6 +48,9 @@ KV_SECRETS = "acm_node_secrets"  # secret-allow: tên khoá kv, không phải gi
 KV_PREFIX = "acm_serial_prefix"
 BOARD = "edge_collector"
 STATE_PENDING = "pending"      # bước 15b cập nhật khi nhận claim_decision/node_revoke
+STATE_REVOKED = "revoked"
+STATE_REJECTED = "rejected"
+BLOCKED_STATES = frozenset((STATE_REVOKED, STATE_REJECTED))   # không dựng hàng mới cho node này
 ANSWERS = frozenset(("created", "updated", "claim", "refused", "invalid"))
 ANSWER_UNKNOWN = "unknown"     # Odoo trả giá trị ngoài danh sách trên
 _SEEN_CAP = 1024               # số khoá "đã đếm/đã log" tối đa giữ trong RAM
@@ -129,7 +132,8 @@ class AcmNodes:
         self._secrets: Optional[dict] = None
         self._frozen: Optional[str] = None
         self._prefix_warned = False
-        self._version = 0                    # tăng khi node/kênh/serial đổi: khoá của _cache
+        self._bad_prefix_logged: Optional[str] = None   # tiền tố sai đã log (log MỘT lần mỗi giá trị)
+        self._version = 0                   # tăng khi node/kênh/serial đổi: khoá của _cache
         self._cache: Optional[tuple] = None  # (version, Announce) lần dựng gần nhất
         self.load_error = False
         self.overflow = False
@@ -190,6 +194,29 @@ class AcmNodes:
             node.last_seen = self._clock()
             return
         self._observe_slow(serial, ch)
+
+    def known(self, serial, ch) -> bool:
+        """Đường nóng (mọi luồng, chỉ tra dict): cặp này đã có ánh xạ kênh? Sai tên/vượt trần
+        thì False - đường đo bỏ qua, chỉ còn history (D18)."""
+        node = self._nodes.get(serial) if isinstance(serial, str) else None
+        return node is not None and isinstance(ch, str) and ch in node.chmap
+
+    def wire(self, serial, ch) -> Optional[tuple]:
+        """(serial Odoo, mã kênh Odoo) để dựng hàng `_rec`, hoặc None: chưa có serial Odoo (tên
+        quá dài/trùng sau khi thêm tiền tố), kênh chưa ánh xạ, hoặc node đã bị thu hồi/từ chối.
+        Chỉ tra dict. Người gọi PHẢI `assign_serials()` + `flush()` trước (tên nằm trên đĩa
+        trước khi hàng dùng nó vào outbox)."""
+        node = self._nodes.get(serial) if isinstance(serial, str) else None
+        if node is None or not node.acm_serial or node.state in BLOCKED_STATES:
+            return None
+        acm_ch = node.chmap.get(ch) if isinstance(ch, str) else None
+        return (node.acm_serial, acm_ch) if acm_ch else None
+
+    def blocked_serials(self) -> set:
+        """Serial Odoo của node bị thu hồi/từ chối: lúc DRAIN, hàng đã xếp hàng của chúng bị lọc."""
+        with self._lock:
+            return {n.acm_serial for n in self._nodes.values()
+                    if n.acm_serial and n.state in BLOCKED_STATES}
 
     def _observe_slow(self, serial, ch) -> None:
         if self.load_error:
@@ -292,7 +319,10 @@ class AcmNodes:
         current = settings.acm_serial_prefix
         if self._frozen is None:
             if not _PREFIX_RE.match(current):
-                _logger.error("profile acm: EDGE_ACM_SERIAL_PREFIX không hợp lệ - chưa announce")
+                # Gọi lại mỗi nhịp flush (1 s) và announce (10 s): log MỘT lần cho mỗi giá trị sai.
+                if self._bad_prefix_logged != current:
+                    self._bad_prefix_logged = current
+                    _logger.error("profile acm: EDGE_ACM_SERIAL_PREFIX không hợp lệ - chưa announce")
                 return False
             try:
                 self._store.kv_set(KV_PREFIX, {"prefix": current})
@@ -338,23 +368,22 @@ class AcmNodes:
         self._secrets = updated
         return True
 
-    # ------------------------------------------------------------------
-    # announce
-    # ------------------------------------------------------------------
-    def prepare(self) -> Optional[Announce]:
-        """Gán serial Odoo cho node mới, ghi bền mọi thứ (serial + bí mật PHẢI nằm trên đĩa
-        trước khi gửi), dựng danh sách announce. None = chưa sẵn sàng (lý do đã log)."""
-        if self.load_error or not self.flush():
-            return None
+    def _needs_serial(self) -> bool:
         with self._lock:
-            needs_serial = any(not n.acm_serial and n.answer != "invalid"
-                               for n in self._nodes.values())
-        if self._frozen is None and not needs_serial:
-            # Chưa có node nào để gán serial: KHÔNG đóng băng tiền tố (operator còn thời gian đặt
-            # EDGE_ACM_SERIAL_PREFIX trước lần announce đầu - D20 "đóng băng ở lần announce đầu").
-            return Announce([], [], "")
+            return any(not n.acm_serial and n.answer != "invalid" for n in self._nodes.values())
+
+    def assign_serials(self) -> bool:
+        """Đóng băng tiền tố (lần đầu cần đặt tên) và gán serial Odoo cho node chưa có. Dùng cho
+        CẢ announce (`prepare`) lẫn dựng hàng đo (AcmRows): tên đầu tiên đi ra khỏi tiến trình -
+        lần announce hoặc lần flush hàng đo đầu tiên, cái nào tới trước - chốt tiền tố cho mãi mãi.
+        False = chưa làm được (load_error, tiền tố sai, không ghi được kv); người gọi thử lại sau.
+        Chưa có node nào cần serial và chưa đóng băng thì KHÔNG đóng băng."""
+        if self.load_error:
+            return False
+        if self._frozen is None and not self._needs_serial():
+            return True
         if not self._freeze_prefix():
-            return None
+            return False
         prefix = self._frozen or ""
         with self._lock:
             taken = {n.acm_serial for n in self._nodes.values() if n.acm_serial}
@@ -372,6 +401,23 @@ class AcmNodes:
                                  "serial %s thêm tiền tố vượt 64 ký tự hoặc trùng" % _show(node.serial))
                 self._dirty_nodes.add(node.serial)
                 self._version += 1
+        return True
+
+    # ------------------------------------------------------------------
+    # announce
+    # ------------------------------------------------------------------
+    def prepare(self) -> Optional[Announce]:
+        """Gán serial Odoo cho node mới, ghi bền mọi thứ (serial + bí mật PHẢI nằm trên đĩa
+        trước khi gửi), dựng danh sách announce. None = chưa sẵn sàng (lý do đã log)."""
+        if self.load_error or not self.flush():
+            return None
+        if self._frozen is None and not self._needs_serial():
+            # Chưa có node nào để gán serial: KHÔNG đóng băng tiền tố (operator còn thời gian đặt
+            # EDGE_ACM_SERIAL_PREFIX trước lần dùng tên đầu tiên - xem assign_serials()).
+            return Announce([], [], "")
+        if not self.assign_serials():
+            return None
+        with self._lock:
             version = self._version
             cached = self._cache
             if cached is not None and cached[0] == version:

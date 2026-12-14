@@ -146,7 +146,9 @@ _FIELDS = [
     {"key": "EDGE_ACM_OUTBOX_MAX_ROWS", "label": "Acm outbox row limit", "default": "0",
      "hint": "0 = unlimited (default). A positive number caps the offline reading queue of "
              "the acm profile: when full the OLDEST readings are dropped and counted - data "
-             "loss on purpose, to protect the edge's disk", "group": "acm"},
+             "loss on purpose, to protect the edge's disk. The cap is checked per flush, so "
+             "the queue can exceed it by up to one second of readings (at most 20000)",
+     "group": "acm"},
     {"key": "EDGE_NAME", "label": "Display name", "default": "",
      "hint": "Name Odoo assigns the pcm.edge record on first self-registration",
      "group": "connection"},

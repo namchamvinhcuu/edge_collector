@@ -46,6 +46,8 @@ async def ops_state(request: Request, since: int = 0):
         acm["config"] = agent.acm_config.status()    # file nguồn cục bộ: trạng thái + lỗi, không nội dung
     if acm is not None:
         acm["nodes"] = agent.acm.nodes_view()        # node ảo + câu trả lời /nodes; không có bí mật
+        if getattr(agent, "acm_rows", None) is not None:
+            acm["outbox"] = agent.acm_rows.view()    # hàng đo chờ gửi: lô/hàng/byte, hàng bỏ, lỗi flush
     return JSONResponse({
         "now": time.time(),
         "stats": c.stats,
@@ -284,7 +286,14 @@ function drawAcm(a) {
   [['Trạng thái Odoo V2', a.state], ['Mã kiểm tra', a.check_code], ['Mã edge', a.code],
    ['Tên', a.name], ['Lỗi gần nhất', a.error], ['Lần thử sau (giây)', a.next_attempt_s],
    ['File nguồn', a.config ? a.config.state : ''], ['Số nguồn', a.config ? a.config.sources : ''],
-   ['Lỗi file nguồn', a.config ? a.config.error : '']
+   ['Lỗi file nguồn', a.config ? a.config.error : ''],
+   ['Hàng đo chờ gửi', a.outbox ? a.outbox.rows : ''],
+   ['Hàng đo đã bỏ (trần outbox)', a.outbox ? a.outbox.dropped : ''],
+   ['Hàng đo trong RAM', a.outbox ? a.outbox.pending : ''],
+   ['Lỗi ghi outbox', a.outbox ? a.outbox.error : ''],
+   ['Hàng đo bị bỏ (tên/giá trị/ts/RAM)', (a.outbox && a.outbox.discarded) ?
+      Object.keys(a.outbox.discarded).map(function (k) { return k + ' ' + a.outbox.discarded[k]; })
+        .join(', ') : '']
   ].forEach(function (x) {
     var card = document.createElement('div'), b = document.createElement('b'),
         sp = document.createElement('span');
