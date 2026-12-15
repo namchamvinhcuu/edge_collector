@@ -28,6 +28,7 @@ import json
 import logging
 import os
 import re
+import stat
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -345,6 +346,13 @@ class AcmConfigWatcher:
             except OSError as e:
                 self._set_problem("error", "không stat được file (%s)" % type(e).__name__,
                                   stamp=("stat-error", type(e).__name__))
+                return
+            if not stat.S_ISREG(st.st_mode):
+                # FIFO/thiết bị/thư mục: `open()` một FIFO không có bên ghi sẽ chặn MÃI trên vòng
+                # asyncio (cả edge đứng); `os.stat` thì không chặn nên chặn được ở đây. Đường dẫn do
+                # người vận hành đặt (/setup) và không được kiểm khi lưu.
+                self._set_problem("error", "đường dẫn không phải file thường: %s" % path.name,
+                                  stamp=("not-regular", stat.S_IFMT(st.st_mode)))
                 return
             stamp = (st.st_mtime_ns, st.st_size)
             if not force and stamp == self._stamp:
