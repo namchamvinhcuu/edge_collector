@@ -44,7 +44,10 @@ def anyio_backend():
 
 @pytest.fixture(autouse=True)
 def _fresh_q_warning_throttle(monkeypatch):
+    """Both process-wide throttles start open in every test: quality's (unusable q) and, since
+    step 16g, node_intake's (wrong-typed input). monkeypatch restores the old value afterwards."""
     monkeypatch.setattr(quality_mod, "_unusable_q_logged_at", float("-inf"))
+    monkeypatch.setattr(node_intake, "_wrong_type_logged_at", float("-inf"))
 
 
 class _RecAgent:
@@ -570,3 +573,283 @@ def test_node_intake_imports_only_quality_from_the_package_and_no_web_stack():
     assert "BAD=[]" in proc.stdout, proc.stdout
     assert ("OURS=['edge_collector', 'edge_collector.node_intake', 'edge_collector.quality']"
             in proc.stdout), proc.stdout
+
+
+# ======================================================================
+# 6. step 16g: one throttled WARNING for wrong-typed input (logger "edge.node_intake")
+# ======================================================================
+
+_SECRET = "SECRET-PAYLOAD-417"      # secret-allow: sentinel payload value, must never reach a log line
+
+
+def _tw(caplog):
+    """WARNINGs of the wrong-type channel only (quality's unusable-q one lives on edge.node_api)."""
+    return [r for r in caplog.records
+            if r.name == "edge.node_intake" and r.levelname == "WARNING"]
+
+
+def _intake_clock(monkeypatch, start):
+    """node_intake.time replaced by a namespace (patching time.monotonic itself would also move
+    the asyncio/anyio clock)."""
+    now = [start]
+    monkeypatch.setattr(node_intake, "time", types.SimpleNamespace(
+        monotonic=lambda: now[0], time=time.time))
+    return now
+
+
+class _HashMap:
+    """Stand-in for a Chaquopy java.util.Map proxy: dict-like, but not a dict."""
+
+    def __init__(self, data):
+        self._d = data
+
+    def get(self, key, default=None):
+        return self._d.get(key, default)
+
+
+class _JavaList:
+    """Stand-in for a Chaquopy java.util.List proxy: sized, iterable, indexable, not a list."""
+
+    def __init__(self, data):
+        self._d = data
+
+    def __len__(self):
+        return len(self._d)
+
+    def __iter__(self):
+        return iter(self._d)
+
+    def __getitem__(self, i):
+        return self._d[i]
+
+
+def _generator():
+    return (x for x in [{"ch": _SECRET, "v": _SECRET}])
+
+
+# (id, factory building a container that carries the secret, expected type name)
+_BAD_CONTAINERS = [
+    ("none", lambda: None, "NoneType"),
+    ("dict", lambda: {"ch": _SECRET, "items": [_SECRET]}, "dict"),
+    ("str", lambda: _SECRET, "str"),
+    ("bytes", lambda: _SECRET.encode(), "bytes"),
+    ("int", lambda: 987654321, "int"),
+    ("generator", _generator, "generator"),
+    ("deque", lambda: __import__("collections").deque([{"ch": _SECRET}]), "deque"),
+    ("javalist", lambda: _JavaList([{"ch": _SECRET, "v": _SECRET}]), "_JavaList"),
+]
+
+
+@pytest.mark.parametrize("make,tname", [(m, t) for _, m, t in _BAD_CONTAINERS],
+                         ids=[i for i, _, _ in _BAD_CONTAINERS])
+def test_wrong_typed_container_logs_one_warning_with_the_type_name_and_still_returns_zeros(
+        make, tname, caplog):
+    caplog.set_level("WARNING", logger="edge.node_intake")
+    agent = _RecAgent()
+
+    res = ingest_measurements(agent, "NODE-T", make())
+
+    assert res == {"accepted": 0, "skipped": 0} and agent.pushed == []
+    warns = _tw(caplog)
+    assert len(warns) == 1
+    msg = warns[0].getMessage()
+    assert "items là %s" % tname in msg
+    assert "'NODE-T'" in msg
+    assert _SECRET not in msg and "987654321" not in msg          # type name only, never a value
+
+
+def test_wrong_typed_generator_is_not_consumed_by_the_warning_path(caplog):
+    caplog.set_level("WARNING", logger="edge.node_intake")
+    gen = _generator()
+
+    ingest_measurements(_RecAgent(), SERIAL, gen)
+
+    assert len(_tw(caplog)) == 1
+    assert next(gen) == {"ch": _SECRET, "v": _SECRET}
+
+
+def test_proxy_map_items_in_a_real_list_are_counted_with_the_first_type_name(caplog):
+    caplog.set_level("WARNING", logger="edge.node_intake")
+    agent = _RecAgent()
+    items = [_HashMap({"ch": _SECRET, "v": _SECRET})] * 3
+
+    res = ingest_measurements(agent, "NODE-M", items)
+
+    assert res == {"accepted": 0, "skipped": 0} and agent.pushed == []
+    warns = _tw(caplog)
+    assert len(warns) == 1
+    msg = warns[0].getMessage()
+    assert "3 mục không phải dict (đầu tiên là _HashMap)" in msg
+    assert _SECRET not in msg
+
+
+def test_mixed_batch_still_accepts_the_valid_items_and_warns_once_about_the_rest(caplog):
+    caplog.set_level("WARNING", logger="edge.node_intake")
+    agent = _RecAgent()
+    items = ["junk", 5, {"ch": "a", "v": 1}, None, {"ch": "b", "v": 2}]
+
+    res = ingest_measurements(agent, SERIAL, items)
+
+    assert res == {"accepted": 2, "skipped": 0}
+    assert [p[1] for p in agent.pushed] == ["a", "b"]
+    warns = _tw(caplog)
+    assert len(warns) == 1
+    assert "3 mục không phải dict (đầu tiên là str)" in warns[0].getMessage()
+
+
+def test_first_bad_type_is_the_first_in_list_order_not_the_most_common(caplog):
+    caplog.set_level("WARNING", logger="edge.node_intake")
+
+    ingest_measurements(_RecAgent(), SERIAL, [{"ch": "a"}, 7, "x", "y", "z"])
+
+    assert "4 mục không phải dict (đầu tiên là int)" in _tw(caplog)[0].getMessage()
+
+
+def test_tuple_with_non_dict_items_warns_like_a_list(caplog):
+    caplog.set_level("WARNING", logger="edge.node_intake")
+
+    res = ingest_measurements(_RecAgent(), SERIAL, ("x", {"ch": "a"}))
+
+    assert res == {"accepted": 1, "skipped": 0}
+    assert "1 mục không phải dict (đầu tiên là str)" in _tw(caplog)[0].getMessage()
+
+
+@pytest.mark.parametrize("items", [
+    [], (),
+    [{"ch": "a", "v": 1}, {"ch": "b", "v": 2, "q": "ok"}],
+    [{"v": 1}, {"ch": ""}, {"ch": None}, {"ch": 0}, {}],          # missing/falsy ch: still silent
+    [{"ch": "a", "q": "junk"}],                                    # unusable q: quality's warning only
+])
+def test_valid_dict_batches_log_no_wrong_type_warning(items, caplog):
+    caplog.set_level("WARNING", logger="edge.node_intake")
+
+    ingest_measurements(_RecAgent(), SERIAL, items)
+
+    assert _tw(caplog) == []
+
+
+def test_refused_items_log_no_wrong_type_warning(caplog):
+    caplog.set_level("WARNING", logger="edge.node_intake")
+
+    ingest_measurements(_RecAgent(refuse_chs={"a"}), SERIAL, [{"ch": "a", "v": 1}])
+
+    assert _tw(caplog) == []
+
+
+def test_non_dict_items_past_the_cap_are_not_counted_and_do_not_warn(caplog):
+    caplog.set_level("WARNING", logger="edge.node_intake")
+    items = [{"ch": "c%d" % i} for i in range(1000)] + ["junk", 5, None]
+
+    res = ingest_measurements(_RecAgent(), SERIAL, items)
+
+    assert res == {"accepted": 1000, "skipped": 0}
+    assert _tw(caplog) == []
+
+
+def test_non_dict_count_is_limited_to_the_first_1000_items(caplog):
+    caplog.set_level("WARNING", logger="edge.node_intake")
+
+    ingest_measurements(_RecAgent(), SERIAL, ["x"] * 1005)
+
+    assert "1000 mục không phải dict" in _tw(caplog)[0].getMessage()
+
+
+def test_wrong_type_warning_is_throttled_to_one_per_60s_and_logs_again_afterwards(
+        monkeypatch, caplog):
+    now = _intake_clock(monkeypatch, 1000.0)
+    caplog.set_level("WARNING", logger="edge.node_intake")
+
+    ingest_measurements(_RecAgent(), SERIAL, None)
+    now[0] = 1030.0
+    ingest_measurements(_RecAgent(), SERIAL, ["x"])           # other kind, same 60 s window
+    now[0] = 1059.9
+    ingest_measurements(_RecAgent(), SERIAL, "str")
+    assert len(_tw(caplog)) == 1
+    now[0] = 1060.0
+    ingest_measurements(_RecAgent(), SERIAL, ["x", "y"])
+
+    warns = _tw(caplog)
+    assert len(warns) == 2
+    assert "items là NoneType" in warns[0].getMessage()
+    assert "2 mục không phải dict" in warns[1].getMessage()
+    assert node_intake._WRONG_TYPE_LOG_EVERY_S == 60.0
+
+
+def test_throttle_is_process_wide_not_per_serial(monkeypatch, caplog):
+    """A hostile client picks the serial, so a per-serial key would not bound the log."""
+    now = _intake_clock(monkeypatch, 5000.0)
+    caplog.set_level("WARNING", logger="edge.node_intake")
+
+    for i in range(50):
+        now[0] += 0.5
+        ingest_measurements(_RecAgent(), "NODE-%d" % i, None)
+
+    assert len(_tw(caplog)) == 1
+
+
+def test_wrong_type_and_unusable_q_warnings_use_separate_throttles(monkeypatch, caplog):
+    _intake_clock(monkeypatch, 100.0)
+    caplog.set_level("WARNING")
+
+    ingest_measurements(_RecAgent(), SERIAL, ["junk", {"ch": "a", "q": "zz"}])
+
+    assert len(_tw(caplog)) == 1                      # edge.node_intake
+    assert len(_warns(caplog)) == 1                   # edge.node_api (quality)
+
+
+def test_serial_with_control_chars_is_logged_with_repr_so_it_cannot_forge_log_lines(caplog):
+    caplog.set_level("WARNING", logger="edge.node_intake")
+
+    ingest_measurements(_RecAgent(), "NODE1\nFAKE 2026 ERROR forged line\r\x1b[31m", None)
+
+    msg = _tw(caplog)[0].getMessage()
+    assert "\n" not in msg and "\r" not in msg and "\x1b" not in msg
+    assert "NODE1" in msg and "\\n" in msg and "\\x1b" in msg
+
+
+def test_wrong_type_warning_text_names_the_cause_and_carries_no_payload_value(caplog):
+    caplog.set_level("WARNING", logger="edge.node_intake")
+
+    ingest_measurements(_RecAgent(), SERIAL, [{"ch": "a", "v": _SECRET}, _SECRET,
+                                              _HashMap({"v": _SECRET, "s": _SECRET})])
+
+    msg = _tw(caplog)[0].getMessage()
+    assert "list/tuple Python thật" in msg and "dict Python thật" in msg and "60" in msg
+    assert _SECRET not in msg
+
+
+def test_http_route_with_junk_non_dict_items_keeps_its_body_and_logs_one_warning(caplog):
+    caplog.set_level("WARNING", logger="edge.node_intake")
+    agent = _RecAgent()
+
+    body = _http(agent, ["junk", 5, None, [1], {"ch": "a", "v": 1}, {"ch": "b", "v": 2}])
+
+    assert body == {"ok": True, "accepted": 2}
+    assert [p[1] for p in agent.pushed] == ["a", "b"]
+    assert len(_tw(caplog)) == 1
+    assert "4 mục không phải dict (đầu tiên là str)" in _tw(caplog)[0].getMessage()
+
+
+def test_http_route_non_list_items_still_never_reaches_the_core_so_no_wrong_type_warning(
+        caplog):
+    caplog.set_level("WARNING", logger="edge.node_intake")
+
+    resp = _client(_RecAgent()).post("/node/v1/measurements", headers={"X-Device-Serial": SERIAL},
+                                     json={"items": "x"})
+
+    assert resp.json() == {"ok": False, "error": "items phải là list"}
+    assert _tw(caplog) == []
+
+
+def test_state_leak_guard_part_1_sets_both_throttles_by_logging():
+    ingest_measurements(_RecAgent(), SERIAL, [None, {"ch": "a", "q": "zz"}])
+
+    assert node_intake._wrong_type_logged_at != float("-inf")
+    assert quality_mod._unusable_q_logged_at != float("-inf")
+
+
+def test_state_leak_guard_part_2_the_autouse_fixture_reopened_both_throttles():
+    """Runs right after part 1 (definition order): a leak would show up here, and as a missing
+    warning in whichever test comes next."""
+    assert node_intake._wrong_type_logged_at == float("-inf")
+    assert quality_mod._unusable_q_logged_at == float("-inf")
