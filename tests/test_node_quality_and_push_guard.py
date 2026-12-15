@@ -20,6 +20,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 import edge_collector.node_api as node_api
+import edge_collector.quality as quality_mod
 from edge_collector import acm_rows
 from edge_collector.config import settings
 from edge_collector.manager import SourceManager
@@ -37,8 +38,9 @@ def anyio_backend():
 
 @pytest.fixture(autouse=True)
 def _fresh_q_warning_throttle(monkeypatch):
-    """`_unusable_q_logged_at` is module state shared by the whole pytest process."""
-    monkeypatch.setattr(node_api, "_unusable_q_logged_at", float("-inf"))
+    """`_unusable_q_logged_at` is module state shared by the whole pytest process. It lives in
+    quality.py since step 16e (moved out of node_api so the agent path needs no fastapi)."""
+    monkeypatch.setattr(quality_mod, "_unusable_q_logged_at", float("-inf"))
 
 
 # ======================================================================
@@ -108,10 +110,10 @@ def test_quality_module_is_the_single_source_and_node_api_reexports_it():
 # ======================================================================
 
 def _clock(monkeypatch, start):
-    """node_api.time replaced by a namespace: patching time.monotonic itself would also move
+    """quality.time replaced by a namespace: patching time.monotonic itself would also move
     the asyncio/anyio clock."""
     now = [start]
-    monkeypatch.setattr(node_api, "time", types.SimpleNamespace(
+    monkeypatch.setattr(quality_mod, "time", types.SimpleNamespace(
         monotonic=lambda: now[0], time=time.time))
     return now
 

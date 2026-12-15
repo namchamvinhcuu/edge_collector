@@ -3,7 +3,14 @@
 
 Module nhỏ không phụ thuộc fastapi/paho/store để cả node_api, mqtt_consumer và drivers dùng chung.
 """
+import logging
+import time
 from typing import Optional
+
+# Giữ tên logger cũ của node_api: cấu hình log/caplog của người vận hành không đổi.
+_logger = logging.getLogger("edge.node_api")
+_UNUSABLE_Q_LOG_EVERY_S = 60.0
+_unusable_q_logged_at = float("-inf")
 
 # Tên chữ (Odoo V2 / gateway Android gửi "ok") -> mã int của edge. Nghịch đảo của
 # acm_rows.QUALITY (không import ở đây: module này không kéo store/config); có test ghim hai bên khớp.
@@ -26,3 +33,14 @@ def parse_quality(q) -> Optional[int]:
             return QUALITY_NAMES.get(q.strip().lower())
         return None
     return code if Q_MIN <= code <= Q_MAX else None
+
+
+def warn_unusable_quality(serial: str, count: int) -> None:
+    """Một WARNING cho các mục bị bỏ vì `q` không dùng được; tối đa 1 dòng / 60 s cho cả tiến trình
+    (node lỗi gửi mỗi giây không được làm ngập log; không khoá theo serial vì serial do client đặt)."""
+    global _unusable_q_logged_at
+    now = time.monotonic()
+    if now - _unusable_q_logged_at >= _UNUSABLE_Q_LOG_EVERY_S:
+        _unusable_q_logged_at = now
+        _logger.warning("node %r: bỏ %d mục có q không hiểu được (chỉ nhận số int32 hoặc ok|stale|bad|sim); "
+                        "log này tối đa 1 lần / %d giây", serial, count, int(_UNUSABLE_Q_LOG_EVERY_S))

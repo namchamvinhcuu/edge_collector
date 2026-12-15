@@ -64,8 +64,7 @@ import time
 import paho.mqtt.client as mqtt
 
 from .config import settings
-from .node_api import warn_unusable_quality
-from .quality import parse_quality
+from .quality import parse_quality, warn_unusable_quality
 
 _logger = logging.getLogger("edge.mqtt_consumer")
 

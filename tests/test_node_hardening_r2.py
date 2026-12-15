@@ -19,6 +19,7 @@ from fastapi.testclient import TestClient
 import edge_collector.manager as manager_mod
 import edge_collector.mqtt_consumer as mqtt_consumer_mod
 import edge_collector.node_api as node_api
+import edge_collector.quality as quality_mod
 from edge_collector.config import settings
 from edge_collector.drivers.base import SourceDriver
 from edge_collector.drivers.mqtt import MqttDriver
@@ -29,7 +30,9 @@ from edge_collector.mqtt_consumer import MqttConsumer
 
 @pytest.fixture(autouse=True)
 def _fresh_q_warning_throttle(monkeypatch):
-    monkeypatch.setattr(node_api, "_unusable_q_logged_at", float("-inf"))
+    # The throttle state lives in quality.py (step 16e: moved out of node_api so the agent path
+    # needs no fastapi); patching the node_api attribute would now raise AttributeError.
+    monkeypatch.setattr(quality_mod, "_unusable_q_logged_at", float("-inf"))
 
 
 # ======================================================================

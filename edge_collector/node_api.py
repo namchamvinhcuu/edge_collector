@@ -27,26 +27,15 @@ from typing import Optional
 
 from fastapi import APIRouter, Header, Request
 
-from .quality import QUALITY_NAMES, parse_quality      # noqa: F401  (parse_quality: tên công khai cũ)
+# parse_quality / warn_unusable_quality sống ở quality.py (KHÔNG import fastapi) để mqtt_consumer,
+# drivers và host không-HTTP (vd app Android chạy EdgeAgent trong tiến trình) dùng được mà không kéo
+# fastapi; import lại ở đây để giữ tên công khai cũ.
+from .quality import QUALITY_NAMES, parse_quality, warn_unusable_quality      # noqa: F401
 
 _logger = logging.getLogger("edge.node_api")
 router = APIRouter(prefix="/node/v1")
 
-
 _QUALITY_NAMES = QUALITY_NAMES          # tên cũ, test ghim vẫn dùng
-_UNUSABLE_Q_LOG_EVERY_S = 60.0
-_unusable_q_logged_at = float("-inf")
-
-
-def warn_unusable_quality(serial: str, count: int) -> None:
-    """Một WARNING cho các mục bị bỏ vì `q` không dùng được; tối đa 1 dòng / 60 s cho cả tiến trình
-    (node lỗi gửi mỗi giây không được làm ngập log; không khoá theo serial vì serial do client đặt)."""
-    global _unusable_q_logged_at
-    now = time.monotonic()
-    if now - _unusable_q_logged_at >= _UNUSABLE_Q_LOG_EVERY_S:
-        _unusable_q_logged_at = now
-        _logger.warning("node %r: bỏ %d mục có q không hiểu được (chỉ nhận số int32 hoặc ok|stale|bad|sim); "
-                        "log này tối đa 1 lần / %d giây", serial, count, int(_UNUSABLE_Q_LOG_EVERY_S))
 
 
 def _key_matches(cached: str, supplied: Optional[str]) -> bool:
