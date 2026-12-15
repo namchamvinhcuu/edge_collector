@@ -1342,7 +1342,7 @@ async def test_ops_state_carries_the_nodes_view_without_secrets_and_with_caps(ma
 
     assert set(body) == {"total", "channels", "dropped_nodes", "dropped_channels", "invalid",
                          "overflow", "load_error", "prefix", "prefix_frozen", "items",
-                         "announce"}
+                         "announce", "auto_approve"}      # auto_approve: step 15b (`_down`)
     assert (body["prefix"], body["prefix_frozen"]) == ("", True)   # prepare() above froze it
     assert set(body["announce"]) == {"state", "error", "last_ok_ts"}
     assert body["announce"]["state"] == "waiting"               # pending edge: not announcing

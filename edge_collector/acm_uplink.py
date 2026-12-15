@@ -170,14 +170,19 @@ class AcmUplink:
         self.drain = AcmDrain(store, self.nodes, lambda: self.link.hub)
         self.link.on_ack = self.drain.acked
         self._drain_task: Optional[asyncio.Task] = None
+        self._down = None                     # AcmDown (bước 15b), gắn qua attach()
 
-    def attach(self, rows=None, birth_fn: Optional[Callable[[str, str], dict]] = None) -> None:
+    def attach(self, rows=None, birth_fn: Optional[Callable[[str, str], dict]] = None,
+               down=None) -> None:
         """Gắn phần của EdgeAgent mà AcmUplink không tự có: liveness của AcmRows (online/offline
-        của node) và hàm dựng `config` cho `_birth` (nguồn của node)."""
+        của node), hàm dựng `config` cho `_birth` (nguồn của node) và bộ xử lý `_down` (AcmDown)."""
         if rows is not None:
             self.link.liveness = rows.liveness
         if birth_fn is not None:
             self.link.birth_fn = birth_fn
+        if down is not None:
+            self._down = down
+            self.link.on_down = down.handle
 
     def _hub_target(self) -> Optional[tuple]:
         """(mã edge, URL hub) khi ĐƯỢC PHÉP kết nối: đang active, có URL wss, mã hợp lệ. Rời
@@ -212,6 +217,8 @@ class AcmUplink:
         self.client = client
         self._load_state()
         self._stopping.clear()
+        if self._down is not None:
+            self._down.start()            # mở lại việc nhận lệnh sau một stop()
         self._task = asyncio.create_task(self._enrol_loop())
         self._task.add_done_callback(self._on_loop_done)
         self._nodes_task = asyncio.create_task(self._announce_loop())
@@ -236,6 +243,8 @@ class AcmUplink:
             t.cancel()
         if pending:
             await asyncio.gather(*pending, return_exceptions=True)
+        if self._down is not None:
+            await self._down.stop()       # lệnh ghi đang chạy/chờ bị huỷ TRƯỚC khi hub ngắt
         await self.link.stop()            # đẩy `_state offline` rồi ngắt hub (êm, chặn vài giây ở luồng phụ)
         self.nodes.flush()                # node/kênh vừa thấy, chưa kịp ghi
         client, self.client = self.client, None

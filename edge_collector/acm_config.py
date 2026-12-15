@@ -70,6 +70,9 @@ class AcmConfig:
     rev: str                                  # hash cả file (config_version)
     source_revs: dict                         # code -> config_rev
     remote_write: frozenset = field(default_factory=frozenset)   # {(serial, channel_code)}
+    # (serial, channel_code) -> code của nguồn khai báo quyền ghi từ xa (`_down cmd` đối chiếu với
+    # driver THẬT SỰ đang phục vụ kênh đó, xem `remote_write_source`).
+    remote_sources: dict = field(default_factory=dict)
 
     @property
     def n_sources(self) -> int:
@@ -160,6 +163,7 @@ def parse_sources(text: str) -> AcmConfig:
     codes, serials = set(), set()
     source_revs: dict = {}
     remote: set = set()
+    remote_sources: dict = {}
     for i, src in enumerate(sources_in):
         at = "sources[%d]" % i
         if not isinstance(src, dict):
@@ -210,6 +214,7 @@ def parse_sources(text: str) -> AcmConfig:
                 raise ConfigError("%s.remote_write_channels: %r không phải kênh của nguồn này"
                                   % (at, x[:60]))
             remote.add((serial, x))
+            remote_sources[(serial, x)] = code
 
         # config_rev: hash TOÀN BỘ nguồn (kể cả kênh - đổi kênh cần restart driver), trừ quyền ghi từ xa.
         body = {k: v for k, v in src.items() if k != "remote_write_channels"}
@@ -232,7 +237,8 @@ def parse_sources(text: str) -> AcmConfig:
 
     file_rev = _hash({"sources": [dict(s) for s in sources_in], "profiles": profiles})
     cfg = {"config_version": file_rev, "sources": sources, "devices": devices, "profiles": profiles}
-    return AcmConfig(cfg=cfg, rev=file_rev, source_revs=source_revs, remote_write=frozenset(remote))
+    return AcmConfig(cfg=cfg, rev=file_rev, source_revs=source_revs, remote_write=frozenset(remote),
+                     remote_sources=remote_sources)
 
 
 def load_file(path: Path) -> AcmConfig:
@@ -275,6 +281,7 @@ class AcmConfigWatcher:
         self._error = ""
         self._last_ok_ts = 0.0
         self._current: Optional[AcmConfig] = None
+        self._applying = False                   # `apply_config` đang chạy HOẶC lần áp gần nhất không xong
 
     # ---- đọc trạng thái ---------------------------------------------------
     @property
@@ -284,6 +291,16 @@ class AcmConfigWatcher:
     def remote_write_allowed(self, serial: str, channel: str) -> bool:
         cur = self._current
         return cur is not None and (serial, channel) in cur.remote_write
+
+    def remote_write_source(self, serial: str, channel: str) -> Optional[str]:
+        """Code nguồn được phép nhận lệnh ghi từ xa vào (serial, channel), hoặc None. FAIL-CLOSED khi
+        `apply_config` đang chạy hoặc lần áp gần nhất bị huỷ/lỗi: nó đã đổi route/driver trước khi
+        `_current` (danh sách quyền) đổi, nên quyền cũ không được áp lên cấu hình mới (vd vừa bỏ kênh
+        khỏi `remote_write_channels`). Mở lại sau lần áp thành công kế tiếp."""
+        cur = self._current
+        if cur is None or self._applying:
+            return None
+        return cur.remote_sources.get((serial, channel))
 
     def status(self) -> dict:
         cur = self._current
@@ -380,6 +397,10 @@ class AcmConfigWatcher:
             await self._apply(loaded, stamp, path)
 
     async def _apply(self, loaded: AcmConfig, stamp, path: Path) -> None:
+        # Cờ chỉ hạ khi áp THÀNH CÔNG: `apply_config` bị huỷ/lỗi giữa chừng đã đổi route/driver mà
+        # `_current` (danh sách quyền ghi từ xa) vẫn là bản cũ -> quyền ghi từ xa đóng tới lần áp thành
+        # công kế tiếp (reviewer 15b, finding 1).
+        self._applying = True
         try:
             await self.manager.apply_config(loaded.cfg)
         except Exception as e:                                        # noqa: BLE001
@@ -388,6 +409,7 @@ class AcmConfigWatcher:
             return
         self._stamp = stamp
         self._current = loaded
+        self._applying = False
         # `apply_config` nuốt lỗi khởi động từng nguồn (chỉ warning): đối chiếu với driver thật sự
         # đang chạy để không báo "ok" khi nguồn không lên.
         missing = sorted(set(loaded.source_revs) - set(self.manager.running_codes()))

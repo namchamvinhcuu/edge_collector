@@ -45,7 +45,8 @@ BACKOFF_CAP_S = 60.0          # reconnect 1 -> 60 s, gồm cả jitter
 BACKOFF_JITTER = (0.8, 1.2)
 STABLE_S = 30.0               # kết nối sống >= chừng này thì bộ đếm lỗi về 0
 SHUTDOWN_FLUSH_S = 2.0        # chờ PUBACK của `_state offline` khi dừng êm
-DOWN_MAX_BYTES = 65536        # `_down` lớn hơn: bỏ (chưa có bước nào xử lý, chặn tin to bất thường)
+DOWN_MAX_BYTES = 65536        # `_down` lớn hơn: bỏ (log, chặn tin to bất thường)
+DOWN_WARN_EVERY_S = 60.0      # log "bỏ tin _down quá lớn" tối đa chừng này một lần (hub lỗi không làm ngập log)
 WS_WRITE_STALL_S = 30.0       # ghi một khung WebSocket không tiến triển byte nào chừng này: coi như mất kết nối
 STOP_WRITE_GRACE_S = 1.0      # sau stop(): ghi WebSocket đang dở/đã xếp hàng được chờ chừng này rồi mới huỷ
 WS_WRITE_WAIT_S = 0.5         # một lần chờ socket ghi được (cũng là độ trễ tối đa của cờ dừng khi đang ghi)
@@ -144,6 +145,7 @@ class AcmHub:
         self._epoch = 0                # +1 mỗi lần CONNACK ok: bước xả dùng để chạy lại đồng hồ ack
         self._closing = False          # đang dừng êm: vòng ghi WebSocket không bị cờ dừng huỷ nữa
         self._stop_at = 0.0            # mốc monotonic của stop() gần nhất (0 = cờ dừng bật không qua stop())
+        self._down_big_at = float("-inf")   # lần log gần nhất cho `_down` quá lớn
 
     # ------------------------------------------------------------------
     # vòng đời
@@ -487,7 +489,19 @@ class AcmHub:
         self._post(self._cb_ack, mid)
 
     def _on_message(self, client, userdata, msg) -> None:
-        if msg.topic != self._topics["down"] or len(msg.payload) > DOWN_MAX_BYTES:
+        if msg.topic != self._topics["down"]:
+            return
+        if getattr(msg, "retain", False):
+            # Odoo gửi `_down` không retain (pcm_edge.py `retain=False`). Một tin retained (tay/đổi phía
+            # Odoo) sẽ bắn lại ở MỌI lần kết nối - nguy hiểm với lệnh ghi: bỏ, không giao.
+            _logger.warning("acm hub: bỏ một tin _down retained (%d byte)", len(msg.payload))
+            return
+        if len(msg.payload) > DOWN_MAX_BYTES:
+            now = time.monotonic()
+            if now - self._down_big_at >= DOWN_WARN_EVERY_S:
+                self._down_big_at = now
+                _logger.warning("acm hub: bỏ một tin _down %d byte (trần %d byte)",
+                                len(msg.payload), DOWN_MAX_BYTES)
             return
         self._post(self._cb_down, bytes(msg.payload))
 

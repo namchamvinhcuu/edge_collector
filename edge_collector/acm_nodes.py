@@ -19,6 +19,7 @@ Thiết kế: vault `Features/ACM-V2-Edge-Uplink-Design` §4, Plan `acm-edge-upg
 - Câu trả lời `/nodes` cho từng node (`created|updated|claim|refused|invalid`) được lưu và hiện ở /ops.
 """
 import hashlib
+import hmac
 import json
 import logging
 import re
@@ -47,10 +48,13 @@ _SECRET_RE = re.compile(r"^[0-9a-f]{64}\Z")
 KV_SECRETS = "acm_node_secrets"  # secret-allow: tên khoá kv, không phải giá trị bí mật
 KV_PREFIX = "acm_serial_prefix"
 BOARD = "edge_collector"
-STATE_PENDING = "pending"      # bước 15b cập nhật khi nhận claim_decision/node_revoke
+STATE_PENDING = "pending"      # mới announce; `_down claim_decision`/`node_revoke` (bước 15b) đổi sang dưới
+STATE_APPROVED = "approved"
 STATE_REVOKED = "revoked"
 STATE_REJECTED = "rejected"
 BLOCKED_STATES = frozenset((STATE_REVOKED, STATE_REJECTED))   # không dựng hàng mới cho node này
+# `claim_decision.status` Odoo gửi (pcm_node_enroll._pcm_decision); giá trị khác bị bỏ, không đoán.
+DECISION_STATES = {"approved": STATE_APPROVED, "rejected": STATE_REJECTED}
 ANSWERS = frozenset(("created", "updated", "claim", "refused", "invalid"))
 ANSWER_UNKNOWN = "unknown"     # Odoo trả giá trị ngoài danh sách trên
 _SEEN_CAP = 1024               # số khoá "đã đếm/đã log" tối đa giữ trong RAM
@@ -137,6 +141,7 @@ class AcmNodes:
         self._cache: Optional[tuple] = None  # (version, Announce) lần dựng gần nhất
         self.load_error = False
         self.overflow = False
+        self.auto_approve: Optional[bool] = None   # công tắc `_down auto_approve` (chỉ hiển thị; None = chưa nhận)
         self.dropped_nodes = 0       # node mới bị bỏ vì vượt trần EDGE_ACM_MAX_NODES
         self.dropped_channels = 0    # kênh mới bị bỏ vì vượt trần EDGE_ACM_MAX_CHANNELS
         self.invalid = 0             # serial/kênh sai quy tắc tên (bỏ, không đổi tên)
@@ -495,6 +500,78 @@ class AcmNodes:
         self.flush()
 
     # ------------------------------------------------------------------
+    # quyết định từ Odoo qua `_down` (bước 15b). Serial/kênh trong tin là serial/kênh ODOO.
+    # ------------------------------------------------------------------
+    def _by_acm_serial(self, acm_serial) -> Optional["_Node"]:
+        """Gọi khi đang giữ `self._lock`."""
+        if not (isinstance(acm_serial, str) and acm_serial):
+            return None
+        for node in self._nodes.values():
+            if node.acm_serial == acm_serial:
+                return node
+        return None
+
+    def _set_state(self, node: "_Node", state: str) -> str:
+        """Gọi khi đang giữ `self._lock`. `applied` | `unchanged`."""
+        if node.state == state:
+            return "unchanged"
+        node.state = state
+        self._dirty_nodes.add(node.serial)
+        self._version += 1
+        return "applied"
+
+    def apply_decision(self, acm_serial, status, secret_sha256) -> str:
+        """`claim_decision` của Odoo. CHỈ áp khi `secret_sha256` khớp bí mật CỦA node này: Odoo cũng
+        gửi `rejected` kèm khóa của một yêu cầu khác (khóa mới/edge khác) trong khi node vẫn chạy
+        đã duyệt - tin đó không phải về node này. Trả mã ngắn để log: `applied` | `unchanged` |
+        `bad_status` | `bad_secret` | `unknown_node` | `no_secret` | `secret_mismatch` | `error`."""
+        state = DECISION_STATES.get(status) if isinstance(status, str) else None
+        if state is None:
+            return "bad_status"
+        if not (isinstance(secret_sha256, str) and _SECRET_RE.match(secret_sha256)):
+            return "bad_secret"
+        if self.load_error or not self._ensure_secrets([]):
+            return "error"
+        with self._lock:
+            node = self._by_acm_serial(acm_serial)
+            if node is None:
+                return "unknown_node"
+            own = (self._secrets or {}).get(node.acm_serial)
+            if own is None:
+                return "no_secret"
+            own_hash = hashlib.sha256(own.encode("ascii")).hexdigest()
+            if not hmac.compare_digest(own_hash, secret_sha256):
+                return "secret_mismatch"
+            result = self._set_state(node, state)
+        self.flush()
+        return result
+
+    def revoke(self, acm_serial) -> str:
+        """`node_revoke` của Odoo: ngừng dựng hàng/báo diện cho node (hàng đã xếp hàng bị lọc lúc
+        xả). `applied` | `unchanged` | `unknown_node`."""
+        with self._lock:
+            node = self._by_acm_serial(acm_serial)
+            if node is None:
+                return "unknown_node"
+            result = self._set_state(node, STATE_REVOKED)
+        self.flush()
+        return result
+
+    def command_target(self, acm_serial, acm_ch) -> Optional[tuple]:
+        """Ánh xạ NGƯỢC (serial Odoo, kênh Odoo) -> (serial gốc, tên kênh gốc, trạng thái node) cho
+        `_down cmd`; None nếu node/kênh không có. Tên kênh gốc là tên trong file nguồn."""
+        if not isinstance(acm_ch, str):
+            return None
+        with self._lock:
+            node = self._by_acm_serial(acm_serial)
+            if node is None:
+                return None
+            for raw, code in node.chmap.items():
+                if code == acm_ch:
+                    return node.serial, raw, node.state
+        return None
+
+    # ------------------------------------------------------------------
     # hiển thị (không có bí mật; tên node/kênh đến từ mạng -> người gọi phải escape)
     # ------------------------------------------------------------------
     def view(self) -> dict:
@@ -519,6 +596,7 @@ class AcmNodes:
                 "invalid": self.invalid,
                 "overflow": self.overflow,
                 "load_error": self.load_error,
+                "auto_approve": self.auto_approve,
                 "prefix": self._prefix(),
                 "prefix_frozen": self._frozen is not None,
                 "items": items,

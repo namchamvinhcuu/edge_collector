@@ -57,6 +57,7 @@ class HubLink:
         self.liveness = None                  # NodeLiveness của AcmRows (gắn qua attach)
         self.birth_fn: Callable[[str, str], dict] = lambda serial, channel: {}
         self.on_ack: Callable[[int], None] = lambda mid: None    # bước xả outbox gắn vào (acm_drain)
+        self.on_down: Callable[[bytes], None] = lambda payload: None   # `_down` (AcmDown, bước 15b)
         self._generation = 0                  # tăng mỗi lần dựng hub: PUBACK của hub cũ bị bỏ
         self.hub: Optional[AcmHub] = None
         self._lingering: Optional[AcmHub] = None    # hub đã yêu cầu dừng nhưng luồng còn kẹt
@@ -184,6 +185,7 @@ class HubLink:
                 code, self._key_fn(), url, asyncio.get_running_loop(),
                 on_connected=self._on_connected, on_disconnected=self._on_disconnected,
                 on_ack=lambda mid: self._on_ack(generation, mid),
+                on_down=lambda payload: self._on_down(generation, payload),
                 max_inflight=max(20, 3 * settings.acm_max_nodes + 20))
             hub.start()
         except ValueError as exc:
@@ -210,6 +212,16 @@ class HubLink:
         """PUBACK của hub: chỉ hub HIỆN TẠI được tính (mid của một client cũ có thể trùng mid hiện tại)."""
         if generation == self._generation and self.hub is not None:
             self.on_ack(mid)
+
+    def _on_down(self, generation: int, payload: bytes) -> None:
+        """Tin `_down` của hub: chỉ hub HIỆN TẠI được tính (một hub đã dừng không được ra lệnh nữa).
+        Lỗi của bên xử lý không bao giờ lan ra vòng asyncio: log rồi bỏ tin đó."""
+        if generation != self._generation or self.hub is None:
+            return
+        try:
+            self.on_down(payload)
+        except Exception:                                            # noqa: BLE001
+            _logger.exception("profile acm: lỗi khi xử lý tin _down")
 
     def _current_ip(self) -> str:
         now = self._clock()

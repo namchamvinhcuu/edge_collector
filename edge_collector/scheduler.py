@@ -14,6 +14,7 @@ import time
 import uuid
 
 from .acm_config import AcmConfigWatcher
+from .acm_down import AcmDown
 from .acm_rows import FLUSH_S as ACM_FLUSH_S, AcmRows
 from .acm_uplink import AcmUplink
 from .config import UPLINK_PROFILES, settings
@@ -113,7 +114,9 @@ class EdgeAgent:
         self.acm_rows = AcmRows(self.store, self.acm.nodes) if self.acm is not None else None
         if self.acm is not None:
             # liveness (online/offline của node) + nguồn của node cho `_birth` trên hub (bước 12a).
-            self.acm.attach(rows=self.acm_rows, birth_fn=self._acm_birth_config)
+            # `_down` của hub: quyết định node + lệnh ghi (mặc định TẮT, EDGE_ACM_COMMANDS) - bước 15b.
+            self.acm.attach(rows=self.acm_rows, birth_fn=self._acm_birth_config,
+                            down=AcmDown(self.acm.nodes, self.manager, self.acm_config))
         self._acm_observe_err = False
         self._acm_flush_err_classes: set = set()
 
