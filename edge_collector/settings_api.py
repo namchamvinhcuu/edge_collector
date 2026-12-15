@@ -134,9 +134,10 @@ _FIELDS = [
      "hint": "An identical command (same node, channel and value) inside this window is "
              "ignored - Odoo commands carry no id, so a redelivery cannot be told apart",
      "group": "acm"},
-    {"key": "EDGE_ACM_REPLAY_WINDOW_S", "label": "Replay window (s)", "default": "120",
+    {"key": "EDGE_ACM_REPLAY_WINDOW_S", "label": "Replay window (s)", "default": "0",
      "hint": "After a reconnect, batches delivered in the last N seconds are sent again "
-             "(Odoo drops duplicates). 0 = off", "group": "acm"},
+             "(Odoo drops duplicates but logs an ERROR line per repeated row). 0 = off (default)",
+     "group": "acm"},
     {"key": "EDGE_ACM_MAX_NODES", "label": "Max nodes", "default": "200",
      "hint": "Cap on auto-created nodes; readings of further serials are dropped and counted",
      "group": "acm"},

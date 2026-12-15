@@ -180,7 +180,8 @@ async def test_ops_state_carries_the_view_dict_for_acm(make_rig):
     assert set(hub) == {"state", "error", "reconnects", "host", "nodes"}
     assert drain == rig.up.drain_view()
     assert set(drain) == {"inflight_rows", "inflight_age_s", "sent_rows", "sent_batches",
-                          "filtered_rows", "unsendable_rows", "forced_reconnects", "error"}
+                          "filtered_rows", "unsendable_rows", "forced_reconnects",
+                          "replayed_rows", "replayed_batches", "replay_buffer_bytes", "error"}
     assert outbox == rig.agent.acm_rows.view()
     assert set(outbox) == {"batches", "rows", "bytes", "dropped", "oldest_age_s", "pending",
                            "error", "discarded"}
@@ -223,7 +224,8 @@ async def test_check_code_visible_behind_the_gate_and_absent_from_public_healthz
     assert "a.check_code" in ops_page and 'id="acmCards"' in ops_page   # the markup that renders it
     assert healthz.status_code == 200
     assert code not in healthz.text
-    assert healthz.json()["acm"] == {"state": "configured", "enrol": "pending"}
+    acm = healthz.json()["acm"]                              # step 16a: counters ride along (pinned in test_acm_drain_replay.py)
+    assert (acm["state"], acm["enrol"]) == ("configured", "pending")
 
 
 # ======================================================================

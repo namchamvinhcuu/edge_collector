@@ -1046,7 +1046,8 @@ async def test_start_with_url_creates_identity_and_client_without_a_request(tmp_
     assert isinstance(up.identity, AcmIdentity) and up.identity.key == KEY
     assert isinstance(up.client, AcmClient)
     assert store.kv_get(acm_identity.KV_KEY) == KEY
-    assert up.status() == {"state": "configured", "enrol": "new"}
+    st = up.status()                                 # step 16a: the running status also carries counters
+    assert (st["state"], st["enrol"]) == ("configured", "new")
     assert no_send == []
     blob = log_blob(acm_logs)
     assert up.identity.check_code in blob            # mã kiểm tra được phép hiển thị
@@ -1076,7 +1077,8 @@ async def test_start_with_httpx_invalid_url_never_raises_and_sends_nothing(
     await up.start()
 
     assert no_send == []
-    assert up.status() == {"state": "configured", "enrol": "new"}
+    st = up.status()                                 # step 16a: the running status also carries counters
+    assert (st["state"], st["enrol"]) == ("configured", "new")
     assert KEY not in log_blob(acm_logs) and bad_url not in log_blob(acm_logs)
     # Dù start() cho qua, client vẫn từ chối gửi khi dùng thật.
     wire_client, wire = make(must_not_be_called)

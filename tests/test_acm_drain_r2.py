@@ -620,7 +620,8 @@ async def test_the_drain_view_has_the_documented_keys_and_no_secret(world):
     view = up.drain_view()
 
     assert set(view) == {"inflight_rows", "inflight_age_s", "sent_rows", "sent_batches",
-                         "filtered_rows", "unsendable_rows", "forced_reconnects", "error"}
+                         "filtered_rows", "unsendable_rows", "forced_reconnects",
+                         "replayed_rows", "replayed_batches", "replay_buffer_bytes", "error"}
     assert view == up.drain.view()
     assert KEY not in repr(view)
 
@@ -651,14 +652,15 @@ async def test_ops_state_carries_the_unsendable_rows_value(make_rig):
     assert drain["unsendable_rows"] == 4 and drain["filtered_rows"] == 0
 
 
-def test_ops_page_has_the_six_drain_cards_in_the_acm_panel():
+def test_ops_page_has_the_seven_drain_cards_in_the_acm_panel():
     body = drawacm_source()
 
     for label, field in (("Hàng đã gửi hub (PUBACK)", "a.drain.sent_rows"),
                          ("Hàng đang chờ PUBACK", "a.drain.inflight_rows"),
                          ("Ép nối lại do không PUBACK (lần)", "a.drain.forced_reconnects"),
+                         ("Hàng phát lại sau nối lại", "a.drain.replayed_rows"),
                          ("Hàng bỏ (node thu hồi/từ chối)", "a.drain.filtered_rows"),
                          ("Hàng bỏ (lô hỏng không mã hoá được)", "a.drain.unsendable_rows"),
                          ("Lỗi xả outbox", "a.drain.error")):
         assert label in body and field in body, (label, field)
-    assert body.count("a.drain ?") == 6                         # guarded: an old state has no `drain`
+    assert body.count("a.drain ?") == 7                      # guarded: an old state has no `drain`

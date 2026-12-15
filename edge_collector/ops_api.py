@@ -294,6 +294,7 @@ function drawAcm(a) {
    ['Hàng đã gửi hub (PUBACK)', a.drain ? a.drain.sent_rows : ''],
    ['Hàng đang chờ PUBACK', a.drain ? a.drain.inflight_rows : ''],
    ['Ép nối lại do không PUBACK (lần)', a.drain ? a.drain.forced_reconnects : ''],
+   ['Hàng phát lại sau nối lại', a.drain ? a.drain.replayed_rows : ''],
    ['Hàng bỏ (node thu hồi/từ chối)', a.drain ? a.drain.filtered_rows : ''],
    ['Hàng bỏ (lô hỏng không mã hoá được)', a.drain ? a.drain.unsendable_rows : ''],
    ['Lỗi xả outbox', a.drain ? a.drain.error : ''],

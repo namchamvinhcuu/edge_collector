@@ -251,6 +251,13 @@ def no_secret(text):
     return KEY not in text and KEY_SHA not in text
 
 
+def enrol_status(up):
+    """The enrolment part of `AcmUplink.status()`: once the loop runs (step 16a) the public status also
+    carries counters; those are pinned in test_acm_drain_replay.py."""
+    st = up.status()
+    return {k: st[k] for k in ("state", "enrol") if k in st}
+
+
 async def registered(world):
     """Boot + the register step (default reply: pending). The clock has advanced by its delay."""
     up = await world.boot()
@@ -334,19 +341,19 @@ async def test_status_and_view_shapes_before_and_after_start(tmp_path, monkeypat
     up = w.make()
     assert up.status() == {"state": "configured"} and up.view()["state"] == "disabled"
 
-    await up.start()                                       # started: configured + enrol
-    assert up.status() == {"state": "configured", "enrol": "new"}
+    await up.start()                                       # started: configured + enrol (+ counters, 16a)
+    assert enrol_status(up) == {"state": "configured", "enrol": "new"}
     seen = []
 
     def probe(request):                                    # while /register is in flight
-        seen.append((up.state, up.status(), up.view()["state"]))
+        seen.append((up.state, enrol_status(up), up.view()["state"]))
         return PEND(request)
 
     w.hub.push("register", probe)
     await up.step()
     assert seen == [("registering", {"state": "configured", "enrol": "registering"},
                      "registering")]
-    assert up.status() == {"state": "configured", "enrol": "pending"}
+    assert enrol_status(up) == {"state": "configured", "enrol": "pending"}
 
     bad = Store(tmp_path / "bad.db")                       # identity cannot be persisted: error
 
@@ -1555,7 +1562,7 @@ async def test_start_after_the_loop_task_died_starts_a_new_loop(world):
     await up.start()                                                    # NOT a no-op any more
 
     assert up._task is not dead and not up._task.done()
-    assert up.state == "new" and up.status() == {"state": "configured", "enrol": "new"}
+    assert up.state == "new" and enrol_status(up) == {"state": "configured", "enrol": "new"}
     await up.stop()
 
 
@@ -1579,7 +1586,7 @@ async def test_loop_ending_by_itself_with_an_exception_logs_the_class_only_and_r
     assert not errors[0].exc_info
     blob = log_blob(acm_logs)
     assert "SECRET" not in blob and "proxy" not in blob and "/etc" not in blob
-    assert up.status() == {"state": "configured", "enrol": "stopped"}
+    assert enrol_status(up) == {"state": "configured", "enrol": "stopped"}
     assert up.view()["state"] == "stopped" and up.state == "stopped"
     assert no_secret(json.dumps(up.status())) and no_secret(json.dumps(up.view()))
     await up.stop()

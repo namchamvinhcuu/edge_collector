@@ -167,10 +167,12 @@ class AcmUplink:
                             self.nodes, **link_args)
         self._hub_task: Optional[asyncio.Task] = None
         # --- xả acm_outbox lên hub (bước 12b) ---
-        self.drain = AcmDrain(store, self.nodes, lambda: self.link.hub)
+        self.drain = AcmDrain(store, self.nodes, lambda: self.link.hub,
+                              replay_window_fn=lambda: settings.acm_replay_window_s)
         self.link.on_ack = self.drain.acked
         self._drain_task: Optional[asyncio.Task] = None
         self._down = None                     # AcmDown (bước 15b), gắn qua attach()
+        self._stats_warned_at: Optional[float] = None   # throttle log lỗi thống kê outbox của /healthz
 
     def attach(self, rows=None, birth_fn: Optional[Callable[[str, str], dict]] = None,
                down=None) -> None:
@@ -317,7 +319,24 @@ class AcmUplink:
             return {"state": "disabled"}
         if self._task is None:
             return {"state": "configured"}
-        return {"state": "configured", "enrol": self.state}
+        # Chỉ số đếm + trạng thái thô của hub (đủ cho giám sát từ xa): không khóa, URL, host, mã kiểm tra
+        # hay chuỗi lỗi (có thể chứa nội dung từ mạng).
+        hub, drain = self.link.view(), self.drain.view()
+        try:
+            outbox = self.store.acm_outbox_stats()
+        except Exception:                                            # noqa: BLE001
+            # Lỗi SQLite không được làm /healthz trả 500 (HEALTHCHECK của Docker): thiếu số đếm thôi.
+            now = time.monotonic()
+            if self._stats_warned_at is None or now - self._stats_warned_at >= 60.0:
+                # /healthz công khai: tối đa một traceback mỗi 60 s, kẻ gọi không nhân được log.
+                self._stats_warned_at = now
+                _logger.warning("profile acm: /healthz không đọc được thống kê outbox", exc_info=True)
+            outbox = {"rows": None, "dropped": None}
+        return {"state": "configured", "enrol": self.state, "hub": hub["state"],
+                "hub_reconnects": hub["reconnects"], "nodes": hub["nodes"],
+                "outbox_rows": outbox["rows"], "outbox_dropped": outbox["dropped"],
+                "sent_rows": drain["sent_rows"], "forced_reconnects": drain["forced_reconnects"],
+                "replayed_rows": drain["replayed_rows"]}
 
     def view(self) -> dict:
         """Cho /setup và /ops (đều sau cổng EDGE_SETUP_TOKEN): mã kiểm tra để admin Odoo đối

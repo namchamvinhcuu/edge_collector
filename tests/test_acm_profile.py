@@ -480,7 +480,7 @@ _HOT = [
     ("EDGE_ACM_CMD_SUPPRESS_S", "acm_cmd_suppress_s", 2.0,
      [("5", 5.0), ("0.5", 0.5), ("0", 0.0)],
      ["abc", "nan", "inf", "-inf", "-1", "-0.5", "1e999"], 77.0),
-    ("EDGE_ACM_REPLAY_WINDOW_S", "acm_replay_window_s", 120,
+    ("EDGE_ACM_REPLAY_WINDOW_S", "acm_replay_window_s", 0,
      [("30", 30), ("0", 0), ("86400", 86400)],
      ["abc", "1.5", " ", "-1", "-5", "86401", "99999999999"], 999),
     ("EDGE_ACM_MAX_NODES", "acm_max_nodes", 200, [("10", 10), ("1", 1), ("10000", 10000)],
@@ -535,8 +535,8 @@ def test_acm_hot_key_blank_unset_or_garbage_resets_to_safe_default(
     ("EDGE_ACM_MAX_CHANNELS", "acm_max_channels", "0", 64),
     ("EDGE_ACM_MAX_CHANNELS", "acm_max_channels", "-7", 64),
     ("EDGE_ACM_MAX_CHANNELS", "acm_max_channels", "10001", 64),
-    ("EDGE_ACM_REPLAY_WINDOW_S", "acm_replay_window_s", "-5", 120),
-    ("EDGE_ACM_REPLAY_WINDOW_S", "acm_replay_window_s", "86401", 120),
+    ("EDGE_ACM_REPLAY_WINDOW_S", "acm_replay_window_s", "-5", 0),
+    ("EDGE_ACM_REPLAY_WINDOW_S", "acm_replay_window_s", "86401", 0),
     ("EDGE_ACM_OUTBOX_MAX_ROWS", "acm_outbox_max_rows", "-1", 0),
     ("EDGE_ACM_OUTBOX_MAX_ROWS", "acm_outbox_max_rows", "1000000001", 0),
 ])
@@ -592,7 +592,7 @@ def test_acm_defaults_of_a_fresh_settings_object():
     fresh = config.Settings()
     assert (fresh.acm_commands, fresh.acm_cmd_suppress_s, fresh.acm_replay_window_s,
             fresh.acm_max_nodes, fresh.acm_max_channels, fresh.acm_outbox_max_rows) == (
-        False, 2.0, 120, 200, 64, 0)
+        False, 2.0, 0, 200, 64, 0)
     assert config.UPLINK_PROFILES == ("pcm", "smt", "acm")
 
 
@@ -864,7 +864,7 @@ def test_import_time_settings_rejected_values_fall_back_to_defaults_and_fail_clo
 
     assert got["acm_url"] == ""
     assert (got["acm_replay_window_s"], got["acm_max_nodes"], got["acm_max_channels"],
-            got["acm_outbox_max_rows"], got["acm_cmd_suppress_s"]) == (120, 200, 64, 0, 2.0)
+            got["acm_outbox_max_rows"], got["acm_cmd_suppress_s"]) == (0, 200, 64, 0, 2.0)
     assert "EDGE_ACM_URL" in stderr                       # cảnh báo có phát ra
     for needle in ("SECRETPW", "TOPSECRET", "evil.example"):
         assert needle not in stderr, needle
@@ -975,7 +975,7 @@ def test_validate_acm_field_rules_are_profile_independent(profile, key, value, v
 
 
 _INT_BOUNDS = {   # key -> (attr, lo, hi, default)
-    "EDGE_ACM_REPLAY_WINDOW_S": ("acm_replay_window_s", 0, 86400, 120),
+    "EDGE_ACM_REPLAY_WINDOW_S": ("acm_replay_window_s", 0, 86400, 0),
     "EDGE_ACM_MAX_NODES": ("acm_max_nodes", 1, 10000, 200),
     "EDGE_ACM_MAX_CHANNELS": ("acm_max_channels", 1, 10000, 64),
     "EDGE_ACM_OUTBOX_MAX_ROWS": ("acm_outbox_max_rows", 0, 10 ** 9, 0),
@@ -1337,7 +1337,8 @@ async def test_acm_uplink_start_with_url_creates_identity_and_starts_the_enrolme
 
     assert up.identity is not None and up.client is not None
     assert store.kv_get("acm_edge_key") == up.identity.key
-    assert up.status() == {"state": "configured", "enrol": "new"}     # chưa kịp chạy bước nào
+    st = up.status()                                                  # từ bước 16a còn kèm số đếm
+    assert (st["state"], st["enrol"]) == ("configured", "new")        # chưa kịp chạy bước nào
     for _ in range(50):
         if seen:
             break

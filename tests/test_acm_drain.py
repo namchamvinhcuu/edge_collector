@@ -274,7 +274,8 @@ async def test_an_empty_outbox_publishes_nothing_and_has_no_flight(env):
     assert env.hub.attempts == 0 and env.calls["acm_outbox_delete"] == []   # nothing to delete either
     assert env.view() == {"inflight_rows": 0, "inflight_age_s": 0.0, "sent_rows": 0,
                           "sent_batches": 0, "filtered_rows": 0, "unsendable_rows": 0,
-                          "forced_reconnects": 0, "error": ""}
+                          "forced_reconnects": 0, "replayed_rows": 0, "replayed_batches": 0,
+                          "replay_buffer_bytes": 0, "error": ""}
 
 
 async def test_a_stored_batch_goes_out_as_one_rec_message_and_stays_stored_until_the_ack(env):

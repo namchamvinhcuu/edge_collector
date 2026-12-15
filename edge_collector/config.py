@@ -100,7 +100,7 @@ def _acm_url_from_env() -> str:
 # Mặc định profile acm (xem Settings.acm_*). Hằng số riêng để reload() dùng lại
 # - ô trống/xoá khỏi .env phải về ĐÚNG mặc định, không giữ giá trị cũ.
 ACM_CMD_SUPPRESS_S_DEFAULT = 2.0
-ACM_REPLAY_WINDOW_S_DEFAULT = 120
+ACM_REPLAY_WINDOW_S_DEFAULT = 0       # mặc định TẮT: mỗi hàng phát lại làm Odoo ghi một dòng ERROR "already exists"
 ACM_MAX_NODES_DEFAULT = 200
 ACM_MAX_CHANNELS_DEFAULT = 64
 ACM_REPLAY_WINDOW_S_MAX = 86400
@@ -195,7 +195,8 @@ class Settings:
     acm_commands: bool = _bool("EDGE_ACM_COMMANDS", False)
     # Cửa sổ chặn lệnh trùng (cùng serial+kênh+giá trị) - V2 `cmd` không có id/ts.
     acm_cmd_suppress_s: float = _float("EDGE_ACM_CMD_SUPPRESS_S", ACM_CMD_SUPPRESS_S_DEFAULT)
-    # Gửi lại các batch đã PUBACK sau mỗi lần reconnect (Odoo dedupe); 0 = tắt.
+    # Gửi lại các batch đã PUBACK trong N giây gần nhất sau mỗi lần reconnect (Odoo dedupe, nhưng
+    # log ERROR mỗi hàng trùng); 0 (mặc định) = tắt. Bộ đệm nằm trong RAM (acm_drain.REPLAY_MAX_BYTES).
     acm_replay_window_s: int = _int_in("EDGE_ACM_REPLAY_WINDOW_S", ACM_REPLAY_WINDOW_S_DEFAULT,
                                        0, ACM_REPLAY_WINDOW_S_MAX)
     # Trần số node tự tạo / số kênh mỗi node (cap chống tràn khi node đẩy serial bừa).
