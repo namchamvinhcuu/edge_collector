@@ -30,6 +30,7 @@ from fastapi import APIRouter, Header, Request
 # parse_quality / warn_unusable_quality sống ở quality.py (KHÔNG import fastapi) để mqtt_consumer,
 # drivers và host không-HTTP (vd app Android chạy EdgeAgent trong tiến trình) dùng được mà không kéo
 # fastapi; import lại ở đây để giữ tên công khai cũ.
+from .node_intake import ingest_measurements
 from .quality import QUALITY_NAMES, parse_quality, warn_unusable_quality      # noqa: F401
 
 _logger = logging.getLogger("edge.node_api")
@@ -94,29 +95,9 @@ async def node_measurements(request: Request, x_device_serial: Optional[str] = H
     if not isinstance(items, list):
         return {"ok": False, "error": "items phải là list"}
 
-    agent = request.app.state.agent
-    n = unusable = 0
-    for it in items[:1000]:
-        if not isinstance(it, dict):
-            continue
-        ch = it.get("ch")
-        if not ch:
-            continue
-        q = parse_quality(it.get("q"))
-        if q is None:
-            unusable += 1
-            continue
-        ts = it.get("ts")
-        # False = edge từ chối (profile acm: serial thuộc nguồn driver) -> không tính vào accepted.
-        if agent.push_node_reading(
-            serial, ch, it.get("v"), it.get("s"), q,
-            (ts / 1000.0) if isinstance(ts, (int, float)) else None,
-            it.get("stable"),
-        ) is False:
-            continue
-        n += 1
-    if unusable:
-        warn_unusable_quality(serial, unusable)
+    # Vòng nhận số đo nằm ở node_intake.py (không phụ thuộc FastAPI, host không-HTTP dùng chung):
+    # q chữ/số, bỏ mục q hỏng, từ chối serial của nguồn driver dưới acm, tối đa 1000 mục.
+    n = ingest_measurements(request.app.state.agent, serial, items)["accepted"]
     if n:
         _logger.info("node %s: accepted %d/%d readings", serial, n, len(items))
     return {"ok": True, "accepted": n}

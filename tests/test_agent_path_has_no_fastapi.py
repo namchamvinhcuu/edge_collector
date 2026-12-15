@@ -36,6 +36,7 @@ BLOCKED = ("fastapi", "starlette", "pydantic", "pydantic_core", "uvicorn")
 # Everything the in-app (non-HTTP) edge may import. Drivers included: SourceManager loads them.
 AGENT_PATH_MODULES = [
     "edge_collector.quality",
+    "edge_collector.node_intake",       # step 16f: FastAPI-free core of /node/v1/measurements
     "edge_collector.config",
     "edge_collector.store",
     "edge_collector.manager",
