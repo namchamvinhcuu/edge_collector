@@ -69,6 +69,27 @@ def _encode_32(dtype: str, value: float):
     return [hi, lo]
 
 
+# Dải số nguyên mà thanh ghi biểu diễn được, theo dtype. dtype không nhận ra (không phải f32) được
+# `_encode_32` ghi như u32 nên dùng dải u32.
+_INT_RANGES = {"i16": (-0x8000, 0x7FFF), "u16": (0, 0xFFFF),
+               "i32": (-0x80000000, 0x7FFFFFFF), "u32": (0, 0xFFFFFFFF)}
+_F32_MAX = 3.4028234663852886e38
+
+
+def _range_error(dtype: str, raw: float):
+    """Thông điệp lỗi nếu `raw` (đã hữu hạn) KHÔNG nằm trong dải của dtype, None nếu hợp lệ. Số nguyên
+    được kiểm sau khi làm tròn (đúng giá trị sẽ ghi). Trước đây u16/i16/u32 cắt vòng bằng `& 0xFFFF`
+    (70000 -> 4464, -1 vào u16 -> 65535) và ghi lặng lẽ xuống PLC."""
+    if dtype == "f32":
+        if abs(raw) > _F32_MAX:
+            return "value ngoài dải của f32"
+        return None
+    low, high = _INT_RANGES.get(dtype) or _INT_RANGES["u32"]
+    if not low <= round(raw) <= high:
+        return "value ngoài dải %s..%s của dtype %s" % (low, high, dtype if dtype in _INT_RANGES else "u32")
+    return None
+
+
 class ModbusDriver(SourceDriver):
     kind = "modbus"
 
@@ -183,9 +204,15 @@ class ModbusDriver(SourceDriver):
         # tràn ra inf: f32 sẽ ghi NaN/Inf thẳng xuống PLC mà vẫn báo ok.
         if not math.isfinite(raw):
             return {"ok": False, "status": "error", "error": "value không phải số hữu hạn"}
+        dtype = (point.get("dtype") or "u16").lower()
+        # Vượt dải thì TỪ CHỐI, không cắt vòng: một giá trị sai ghi xuống PLC/biến tần thật mà vẫn báo ok.
+        out_of_range = _range_error(dtype, raw)
+        if out_of_range:
+            _logger.warning("%s.%s: từ chối ghi reg=%s: %s (value=%s, raw=%s)", self.code,
+                            channel_code, point.get("reg"), out_of_range, value, raw)
+            return {"ok": False, "status": "error", "error": out_of_range}
         from pymodbus.exceptions import ModbusIOException
         try:
-            dtype = (point.get("dtype") or "u16").lower()
             if dtype in ("i16", "u16"):
                 # round(), KHÔNG int() - cùng lý do với _encode_32() ở trên.
                 rr = await self._client.write_register(addr, round(raw) & 0xFFFF, device_id=self._unit)
