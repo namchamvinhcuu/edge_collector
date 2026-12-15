@@ -39,6 +39,8 @@ NODE_CMD_MAX_BYTES = 192
 # Node đã khai sig_cmd (firmware mới) dùng bộ đệm 320 byte (mqtt_link.c
 # CMD_JSON_MAX, bỏ gói khi data_len >= 320) - gói ký đi dạng canonical.
 NODE_SIGNED_CMD_MAX_BYTES = 320
+# Trần số serial node nhớ lần thấy cuối (touch_node): rộng hơn nhiều so với một site thật.
+NODE_SEEN_MAX = 5000
 
 
 class SourceManager:
@@ -53,6 +55,9 @@ class SourceManager:
         self._drivers: dict[str, SourceDriver] = {}
         self._source_rev: dict[str, int] = {}
         self._route: dict[tuple, str] = {}          # (serial, ch) -> source code
+        # Serial có ít nhất một kênh thuộc nguồn DRIVER (không phải edge/http_node) theo cấu hình;
+        # thay nguyên khối trong apply_config, đường nóng chỉ tra frozenset.
+        self._driver_serials: frozenset = frozenset()
         # (serial, ch) -> {"max_age_ms": int|None, "must_send_every": bool}. Odoo
         # tính must_send_every = raw_forward or write_mode=='add' or bool(trigger_ids)
         # (contract chốt 2026-09-29 với pcm_base) - thiếu field/không rõ -> mặc định
@@ -90,6 +95,11 @@ class SourceManager:
     def mqtt_topic_bases(self) -> list:
         """Gốc topic của mọi nguồn MQTT đang chạy (xem /api/publish)."""
         return [d.topic_base() for d in self._drivers.values() if isinstance(d, MqttDriver)]
+
+    def driver_owns_serial(self, serial) -> bool:
+        """Serial này do một nguồn driver (Modbus/OPC-UA/...) đọc, theo cấu hình đang áp dụng
+        (kể cả driver khởi động lỗi): một host LAN không được đẩy số đo vào serial đó."""
+        return isinstance(serial, str) and serial in self._driver_serials
 
     def driver_for_channel(self, serial: str, ch_code: str) -> Optional[SourceDriver]:
         code = self._route.get((serial, ch_code))
@@ -135,6 +145,8 @@ class SourceManager:
 
         wanted = {s["code"]: s for s in (cfg.get("sources") or []) if s.get("kind") not in
                   ("edge", "http_node")}
+        self._driver_serials = frozenset(serial for (serial, _ch), code in route.items()
+                                         if code in wanted)
 
         for code in list(self._drivers):
             if code not in wanted:
@@ -207,7 +219,14 @@ class SourceManager:
         return (dev or {}).get("api_key") or None
 
     def touch_node(self, serial: str) -> None:
-        self._node_last_seen[serial] = time.time()
+        # /node/v1/* nhận serial lạ không cần khoá (profile acm, hoặc serial Odoo chưa biết): không
+        # có trần thì một host LAN làm bảng này phình vô hạn. Đầy -> bỏ serial lâu không thấy nhất
+        # (LRU: node thật báo đều đặn luôn được làm mới nên không bị đẩy ra).
+        seen = self._node_last_seen
+        seen.pop(serial, None)
+        if len(seen) >= NODE_SEEN_MAX:
+            seen.pop(next(iter(seen)))
+        seen[serial] = time.time()
 
     def known_node_serials(self) -> list:
         return list(self._node_last_seen.keys())

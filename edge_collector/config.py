@@ -107,6 +107,9 @@ ACM_REPLAY_WINDOW_S_MAX = 86400
 ACM_NODES_MAX = 10000
 ACM_CHANNELS_MAX = 10000
 ACM_OUTBOX_ROWS_MAX = 10 ** 9
+# Một hàng `_rec` ~107 byte JSON -> 1.000.000 hàng ~110 MB trên đĩa. Đặt =0 mới là không giới hạn;
+# giá trị rác/âm/vượt trần về MẶC ĐỊNH này (hướng an toàn), không về "không giới hạn".
+ACM_OUTBOX_MAX_ROWS_DEFAULT = 1_000_000
 ACM_NAME_MAX = 64
 ACM_CONTACT_MAX = 128
 ACM_SERIAL_PREFIX_RE = r"[A-Za-z0-9][A-Za-z0-9._-]{0,15}"   # rỗng cũng hợp lệ (xem settings_api)
@@ -203,8 +206,9 @@ class Settings:
     acm_max_nodes: int = _int_in("EDGE_ACM_MAX_NODES", ACM_MAX_NODES_DEFAULT, 1, ACM_NODES_MAX)
     acm_max_channels: int = _int_in("EDGE_ACM_MAX_CHANNELS", ACM_MAX_CHANNELS_DEFAULT,
                                     1, ACM_CHANNELS_MAX)
-    # Trần số DÒNG ĐO (readings) của outbox acm; 0 = không giới hạn (mặc định).
-    acm_outbox_max_rows: int = _int_in("EDGE_ACM_OUTBOX_MAX_ROWS", 0, 0, ACM_OUTBOX_ROWS_MAX)
+    # Trần số DÒNG ĐO (readings) của outbox acm; mặc định 1.000.000 (~110 MB), 0 = không giới hạn.
+    acm_outbox_max_rows: int = _int_in("EDGE_ACM_OUTBOX_MAX_ROWS", ACM_OUTBOX_MAX_ROWS_DEFAULT,
+                                       0, ACM_OUTBOX_ROWS_MAX)
 
     state_dir: Path = field(default_factory=lambda: Path(os.environ.get("EDGE_STATE_DIR", "./var")))
 
@@ -311,7 +315,8 @@ class Settings:
         self.acm_max_nodes = _int_in("EDGE_ACM_MAX_NODES", ACM_MAX_NODES_DEFAULT, 1, ACM_NODES_MAX)
         self.acm_max_channels = _int_in("EDGE_ACM_MAX_CHANNELS", ACM_MAX_CHANNELS_DEFAULT,
                                         1, ACM_CHANNELS_MAX)
-        self.acm_outbox_max_rows = _int_in("EDGE_ACM_OUTBOX_MAX_ROWS", 0, 0, ACM_OUTBOX_ROWS_MAX)
+        self.acm_outbox_max_rows = _int_in("EDGE_ACM_OUTBOX_MAX_ROWS", ACM_OUTBOX_MAX_ROWS_DEFAULT,
+                                           0, ACM_OUTBOX_ROWS_MAX)
 
 
 settings = Settings()

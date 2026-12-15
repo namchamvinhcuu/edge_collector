@@ -144,11 +144,12 @@ _FIELDS = [
     {"key": "EDGE_ACM_MAX_CHANNELS", "label": "Max channels per node", "default": "64",
      "hint": "Cap on channels per node; further channels are dropped and counted",
      "group": "acm"},
-    {"key": "EDGE_ACM_OUTBOX_MAX_ROWS", "label": "Acm outbox row limit", "default": "0",
-     "hint": "0 = unlimited (default). A positive number caps the offline reading queue of "
-             "the acm profile: when full the OLDEST readings are dropped and counted - data "
-             "loss on purpose, to protect the edge's disk. The cap is checked per flush, so "
-             "the queue can exceed it by up to one second of readings (at most 20000)",
+    {"key": "EDGE_ACM_OUTBOX_MAX_ROWS", "label": "Acm outbox row limit", "default": "1000000",
+     "hint": "Caps the offline reading queue of the acm profile (default 1000000 rows, about "
+             "110 MB on disk): when full the OLDEST readings are dropped and counted - data "
+             "loss on purpose, to protect the edge's disk. 0 = unlimited (the queue then grows "
+             "without bound while the edge is not approved or offline). The cap is checked per "
+             "flush, so the queue can exceed it by up to one second of readings (at most 20000)",
      "group": "acm"},
     {"key": "EDGE_NAME", "label": "Display name", "default": "",
      "hint": "Name Odoo assigns the pcm.edge record on first self-registration",

@@ -64,6 +64,8 @@ import time
 import paho.mqtt.client as mqtt
 
 from .config import settings
+from .node_api import warn_unusable_quality
+from .quality import parse_quality
 
 _logger = logging.getLogger("edge.mqtt_consumer")
 
@@ -83,6 +85,7 @@ EPOCH_SANE_S = 1600000000
 # để nhìn thấy một lần bấm nút đi và về, mà không giữ lịch sử trong RAM của
 # một tiến trình đang chạy 24/7.
 TRAFFIC_MAX = 300
+LAMPS_MAX = 1000          # trần số kênh đèn nhớ trên /ops (tên kênh do client đặt)
 
 
 class MqttConsumer:
@@ -319,7 +322,7 @@ class MqttConsumer:
         # HTTP — has_node_or_driver() và /api/command dựa vào đây.
         self._agent.manager.touch_node(serial)
 
-        n = 0
+        n = unusable = 0
         preview = []
         for it in items[:MAX_ITEMS]:
             if not isinstance(it, dict):
@@ -352,15 +355,26 @@ class MqttConsumer:
             # được đúng lúc Odoo hỏng") - xem python-test-writer 2026-09-24
             # (bắt qua test_handle_measurement_tracks_relay_channel_as_lamp).
             if str(ch).startswith("relay"):
+                if ch not in self.lamps and len(self.lamps) >= LAMPS_MAX:
+                    # Tên kênh do client đặt: không có trần thì bảng đèn phình vô hạn. Bỏ đèn
+                    # vào sớm nhất (không đổi thứ tự của các đèn còn lại trên /ops).
+                    self.lamps.pop(next(iter(self.lamps)))
                 self.lamps[ch] = {"v": v, "ts": ts_s or time.time(),
                                   "serial": serial}
             if not settings.mqtt_consumer_forward:
                 continue
-            self._agent.push_node_reading(
-                serial, ch, v, it.get("s"), int(it.get("q") or 0),
-                ts_s, it.get("stable"),
-            )
+            q = parse_quality(it.get("q"))
+            if q is None:
+                unusable += 1
+                continue
+            if self._agent.push_node_reading(
+                serial, ch, v, it.get("s"), q, ts_s, it.get("stable"),
+            ) is False:
+                continue                  # edge từ chối (profile acm, serial của nguồn driver)
             self.stats["forwarded"] += 1
+
+        if unusable:
+            warn_unusable_quality(serial, unusable)
 
         self._log_event("up", topic, len(raw),
                         "%d bản ghi: %s" % (n, ", ".join(preview)))

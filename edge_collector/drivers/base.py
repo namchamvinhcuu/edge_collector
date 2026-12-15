@@ -6,9 +6,14 @@ modbus_rtu/serial/mqtt/sim). manager.py nạp đúng config._as_config() của O
 on_reading(ch_code, v, s, q, ts, stable) — ts là epoch giây (float) hoặc None
 (= 'bây giờ', giống quy ước _ts() trong ingest.py).
 """
+import logging
 import time
 from dataclasses import dataclass, field
 from typing import Callable, Optional
+
+from ..quality import parse_quality
+
+_logger = logging.getLogger("edge.drivers")
 
 ReadingCb = Callable[[str, Optional[float], Optional[str], int, Optional[float], Optional[bool]], None]
 
@@ -31,6 +36,7 @@ class SourceDriver:
         self.code = source_cfg.get("code") or ""
         self.on_reading = on_reading
         self._status = DriverStatus()
+        self._bad_q_logged = False
 
     # -- vòng đời ----------------------------------------------------
     async def start(self) -> None:
@@ -50,7 +56,16 @@ class SourceDriver:
         self._status.status, self._status.error = "error", err[:200]
 
     def _emit(self, ch: str, v=None, s=None, q=0, ts=None, stable=None):
-        self.on_reading(ch, v, s, int(q or 0), ts if ts is not None else time.time(), stable)
+        code = parse_quality(q)
+        if code is None:
+            # `q` do thiết bị ngoài gửi (nguồn MQTT) và không dùng được: bỏ riêng số đọc này,
+            # không để ngoại lệ phá callback. Log MỘT lần mỗi driver (thiết bị lỗi gửi liên tục).
+            if not self._bad_q_logged:
+                self._bad_q_logged = True
+                _logger.warning("nguồn %s: bỏ số đọc kênh %r vì q không hiểu được (chỉ nhận số "
+                                "int32 hoặc ok|stale|bad|sim); chỉ log lần đầu", self.code, ch)
+            return
+        self.on_reading(ch, v, s, code, ts if ts is not None else time.time(), stable)
 
     # -- điều khiển (Odoo -> edge -> thiết bị) -------------------------
     async def command(self, channel_code: str, cmd: str, value=None) -> dict:

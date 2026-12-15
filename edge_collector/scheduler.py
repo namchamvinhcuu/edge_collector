@@ -118,6 +118,7 @@ class EdgeAgent:
             self.acm.attach(rows=self.acm_rows, birth_fn=self._acm_birth_config,
                             down=AcmDown(self.acm.nodes, self.manager, self.acm_config))
         self._acm_observe_err = False
+        self._acm_push_refused = False
         self._acm_flush_err_classes: set = set()
 
     # 29/09 (contract chốt với pcm_base): channel có must_send_every=False (không
@@ -188,10 +189,23 @@ class EdgeAgent:
         drv = self.manager.driver_for_channel(serial, ch) if ch else None
         return {"source": getattr(drv, "kind", "node") if drv is not None else "node"}
 
-    def push_node_reading(self, serial, ch, v, s, q, ts, stable):
+    def push_node_reading(self, serial, ch, v, s, q, ts, stable) -> bool:
         """Lối vào từ node_api.py (node HTTP đẩy thẳng, kind=http_node) — cùng
-        một đường ống với driver.on_reading()."""
+        một đường ống với driver.on_reading().
+
+        Trả False khi KHÔNG nhận. Profile acm không có khoá cho node đẩy (D18), nên một host LAN
+        đẩy được số đo vào serial của nguồn driver sẽ trộn giá trị giả vào node thật: từ chối ở đây
+        (cả đường HTTP lẫn MQTT consumer đều đi qua hàm này). Profile pcm/smt giữ nguyên."""
+        if self.acm is not None and self.manager.driver_owns_serial(serial):
+            # Log MỘT lần: kẻ/node lỗi đẩy mỗi giây không được làm ngập log (đếm không cần: mỗi
+            # mục bị từ chối cũng không vào accepted của /node/v1/measurements).
+            if not self._acm_push_refused:
+                self._acm_push_refused = True
+                _logger.warning("profile acm: từ chối số đo đẩy vào serial %r của nguồn driver "
+                                "(chỉ log lần đầu)", serial)
+            return False
         self._on_value(serial, ch, v, s, q, ts, stable)
+        return True
 
     async def forward_node_heartbeat(self, serial: str, meta: dict) -> dict:
         if self.smt is not None:

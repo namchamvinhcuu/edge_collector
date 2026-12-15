@@ -27,8 +27,26 @@ from typing import Optional
 
 from fastapi import APIRouter, Header, Request
 
+from .quality import QUALITY_NAMES, parse_quality      # noqa: F401  (parse_quality: tên công khai cũ)
+
 _logger = logging.getLogger("edge.node_api")
 router = APIRouter(prefix="/node/v1")
+
+
+_QUALITY_NAMES = QUALITY_NAMES          # tên cũ, test ghim vẫn dùng
+_UNUSABLE_Q_LOG_EVERY_S = 60.0
+_unusable_q_logged_at = float("-inf")
+
+
+def warn_unusable_quality(serial: str, count: int) -> None:
+    """Một WARNING cho các mục bị bỏ vì `q` không dùng được; tối đa 1 dòng / 60 s cho cả tiến trình
+    (node lỗi gửi mỗi giây không được làm ngập log; không khoá theo serial vì serial do client đặt)."""
+    global _unusable_q_logged_at
+    now = time.monotonic()
+    if now - _unusable_q_logged_at >= _UNUSABLE_Q_LOG_EVERY_S:
+        _unusable_q_logged_at = now
+        _logger.warning("node %r: bỏ %d mục có q không hiểu được (chỉ nhận số int32 hoặc ok|stale|bad|sim); "
+                        "log này tối đa 1 lần / %d giây", serial, count, int(_UNUSABLE_Q_LOG_EVERY_S))
 
 
 def _key_matches(cached: str, supplied: Optional[str]) -> bool:
@@ -88,20 +106,28 @@ async def node_measurements(request: Request, x_device_serial: Optional[str] = H
         return {"ok": False, "error": "items phải là list"}
 
     agent = request.app.state.agent
-    n = 0
+    n = unusable = 0
     for it in items[:1000]:
         if not isinstance(it, dict):
             continue
         ch = it.get("ch")
         if not ch:
             continue
+        q = parse_quality(it.get("q"))
+        if q is None:
+            unusable += 1
+            continue
         ts = it.get("ts")
-        agent.push_node_reading(
-            serial, ch, it.get("v"), it.get("s"), int(it.get("q") or 0),
+        # False = edge từ chối (profile acm: serial thuộc nguồn driver) -> không tính vào accepted.
+        if agent.push_node_reading(
+            serial, ch, it.get("v"), it.get("s"), q,
             (ts / 1000.0) if isinstance(ts, (int, float)) else None,
             it.get("stable"),
-        )
+        ) is False:
+            continue
         n += 1
+    if unusable:
+        warn_unusable_quality(serial, unusable)
     if n:
         _logger.info("node %s: accepted %d/%d readings", serial, n, len(items))
     return {"ok": True, "accepted": n}

@@ -69,7 +69,7 @@ class MqttDriver(SourceDriver):
             pass
         if isinstance(data, dict) and data.get("ch"):
             self._emit(data["ch"], v=data.get("v"), s=data.get("s"),
-                       q=int(data.get("q") or 0), stable=data.get("stable"))
+                       q=data.get("q"), stable=data.get("stable"))     # _emit đọc q (parse_quality)
             return
         ch_row = self._by_tag.get(topic)
         base = self.cfg.get("topic_base") or "factory"

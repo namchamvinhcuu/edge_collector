@@ -487,7 +487,7 @@ _HOT = [
      ["abc", "2.5", " ", "0", "-1", "-7", "10001", "99999999999"], 999),
     ("EDGE_ACM_MAX_CHANNELS", "acm_max_channels", 64, [("8", 8), ("1", 1), ("10000", 10000)],
      ["abc", "2.5", " ", "0", "-1", "-7", "10001", "99999999999"], 999),
-    ("EDGE_ACM_OUTBOX_MAX_ROWS", "acm_outbox_max_rows", 0,
+    ("EDGE_ACM_OUTBOX_MAX_ROWS", "acm_outbox_max_rows", 1_000_000,
      [("5000", 5000), ("0", 0), ("1000000000", 10 ** 9)],
      ["abc", "2.5", " ", "-1", "1000000001", "99999999999"], 4242),
 ]
@@ -537,8 +537,8 @@ def test_acm_hot_key_blank_unset_or_garbage_resets_to_safe_default(
     ("EDGE_ACM_MAX_CHANNELS", "acm_max_channels", "10001", 64),
     ("EDGE_ACM_REPLAY_WINDOW_S", "acm_replay_window_s", "-5", 0),
     ("EDGE_ACM_REPLAY_WINDOW_S", "acm_replay_window_s", "86401", 0),
-    ("EDGE_ACM_OUTBOX_MAX_ROWS", "acm_outbox_max_rows", "-1", 0),
-    ("EDGE_ACM_OUTBOX_MAX_ROWS", "acm_outbox_max_rows", "1000000001", 0),
+    ("EDGE_ACM_OUTBOX_MAX_ROWS", "acm_outbox_max_rows", "-1", 1_000_000),
+    ("EDGE_ACM_OUTBOX_MAX_ROWS", "acm_outbox_max_rows", "1000000001", 1_000_000),
 ])
 def test_acm_int_key_out_of_range_resets_to_the_default_not_to_a_bound(
         monkeypatch, key, attr, raw, default):
@@ -551,9 +551,24 @@ def test_acm_int_key_out_of_range_resets_to_the_default_not_to_a_bound(
     assert getattr(config.settings, attr) == default
 
 
-def test_acm_outbox_max_rows_negative_becomes_zero_unlimited(monkeypatch):
+def test_acm_outbox_max_rows_negative_becomes_the_safe_cap_not_unlimited(monkeypatch):
+    """Step 16d: a negative value falls back to the 1_000_000 cap (before: 0 = unlimited, the
+    unsafe direction). Only an explicit 0 means unlimited."""
     config.settings.acm_outbox_max_rows = 100
     monkeypatch.setenv("EDGE_ACM_OUTBOX_MAX_ROWS", "-1")
+
+    config.settings.reload()
+
+    assert config.settings.acm_outbox_max_rows == 1_000_000 != 0
+
+
+def test_acm_outbox_max_rows_explicit_zero_stays_unlimited_and_default_constant_is_pinned(
+        monkeypatch):
+    """Step 16d: an existing .env with EDGE_ACM_OUTBOX_MAX_ROWS=0 keeps meaning unlimited; the
+    default constant is 1_000_000 (~110 MB at ~107 bytes per row)."""
+    assert config.ACM_OUTBOX_MAX_ROWS_DEFAULT == 1_000_000
+    config.settings.acm_outbox_max_rows = 100
+    monkeypatch.setenv("EDGE_ACM_OUTBOX_MAX_ROWS", "0")
 
     config.settings.reload()
 
@@ -592,7 +607,7 @@ def test_acm_defaults_of_a_fresh_settings_object():
     fresh = config.Settings()
     assert (fresh.acm_commands, fresh.acm_cmd_suppress_s, fresh.acm_replay_window_s,
             fresh.acm_max_nodes, fresh.acm_max_channels, fresh.acm_outbox_max_rows) == (
-        False, 2.0, 0, 200, 64, 0)
+        False, 2.0, 0, 200, 64, 1_000_000)
     assert config.UPLINK_PROFILES == ("pcm", "smt", "acm")
 
 
@@ -849,6 +864,26 @@ def test_import_time_settings_normalise_truncate_and_keep_boundary_values():
     assert "EDGE_ACM_URL" not in stderr
 
 
+@pytest.mark.parametrize("raw,expected", [
+    ("0", 0),                      # an existing .env with =0 stays unlimited at boot
+    ("1", 1), ("5000", 5000), ("1000000000", 10 ** 9),
+    ("", 1_000_000), ("-1", 1_000_000), ("abc", 1_000_000), ("1000000001", 1_000_000),
+])
+def test_import_time_outbox_max_rows_zero_stays_unlimited_and_rejected_values_get_the_cap(
+        raw, expected):
+    """The class attribute (boot-time value) has its own _int_in call, separate from reload():
+    its lower bound must stay 0 so `EDGE_ACM_OUTBOX_MAX_ROWS=0` is not turned into the cap."""
+    got, _stderr = _import_time_settings({"EDGE_ACM_OUTBOX_MAX_ROWS": raw})
+
+    assert got["acm_outbox_max_rows"] == expected
+
+
+def test_import_time_outbox_max_rows_unset_is_the_default_cap():
+    got, _stderr = _import_time_settings({})
+
+    assert got["acm_outbox_max_rows"] == 1_000_000
+
+
 @pytest.mark.parametrize("bad", ["rejected-range", "garbage"])
 def test_import_time_settings_rejected_values_fall_back_to_defaults_and_fail_closed(bad):
     if bad == "rejected-range":
@@ -864,7 +899,7 @@ def test_import_time_settings_rejected_values_fall_back_to_defaults_and_fail_clo
 
     assert got["acm_url"] == ""
     assert (got["acm_replay_window_s"], got["acm_max_nodes"], got["acm_max_channels"],
-            got["acm_outbox_max_rows"], got["acm_cmd_suppress_s"]) == (0, 200, 64, 0, 2.0)
+            got["acm_outbox_max_rows"], got["acm_cmd_suppress_s"]) == (0, 200, 64, 1_000_000, 2.0)
     assert "EDGE_ACM_URL" in stderr                       # cảnh báo có phát ra
     for needle in ("SECRETPW", "TOPSECRET", "evil.example"):
         assert needle not in stderr, needle
@@ -978,7 +1013,7 @@ _INT_BOUNDS = {   # key -> (attr, lo, hi, default)
     "EDGE_ACM_REPLAY_WINDOW_S": ("acm_replay_window_s", 0, 86400, 0),
     "EDGE_ACM_MAX_NODES": ("acm_max_nodes", 1, 10000, 200),
     "EDGE_ACM_MAX_CHANNELS": ("acm_max_channels", 1, 10000, 64),
-    "EDGE_ACM_OUTBOX_MAX_ROWS": ("acm_outbox_max_rows", 0, 10 ** 9, 0),
+    "EDGE_ACM_OUTBOX_MAX_ROWS": ("acm_outbox_max_rows", 0, 10 ** 9, 1_000_000),
 }
 
 
@@ -1177,7 +1212,7 @@ def test_post_setup_blank_acm_fields_are_valid_and_reset_hot_settings_to_default
 
     assert resp.status_code == 200
     assert (settings.acm_outbox_max_rows, settings.acm_commands, settings.acm_cmd_suppress_s) == (
-        0, False, 2.0)
+        1_000_000, False, 2.0)
 
 
 # ======================================================================
