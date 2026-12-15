@@ -123,13 +123,39 @@ class HubLink:
             return
         self._present(hub)
 
+    def _offline_all(self, hub: AcmHub, presented: set) -> None:
+        """Dừng êm: node ảo không thể báo gì khi edge đã dừng, mà Odoo chỉ đổi `online` của node theo
+        `_state` của CHÍNH node (tin `edge_state` chỉ chạm edge) -> báo `offline` (retained) cho mọi node
+        TRƯỚC khi hub ngắt; các tin xếp hàng trước `offline` của edge nên đi trước nó. Chỉ khi đang kết
+        nối (không thì không có đường nào để báo). Best effort: lỗi chỉ log, không chặn việc dừng.
+        Edge chết đột ngột thì không làm được (will chỉ cho phép trên `_state` của edge). Chỉ các node
+        ĐÃ báo diện trong kết nối này (không đọc bảng node ở đường dừng: không chạm SQLite/gán serial);
+        node chưa báo diện sẽ được kết nối kế tiếp báo lại theo snapshot."""
+        if not hub.connected:
+            return
+        failed = 0
+        for serial in sorted(presented):
+            if not valid_node_serial(serial):
+                continue
+            try:
+                if not self._publish_state(hub, serial, False):
+                    failed += 1                       # FULL/OFFLINE/ERROR: hàng đợi hub đầy hoặc vừa rớt
+            except Exception as exc:                                 # noqa: BLE001
+                failed += 1                           # một node lỗi không chặn các node sau
+                self._log_once(exc, "profile acm: không báo offline được cho node khi dừng")
+        if failed:
+            _logger.warning("profile acm: %d node chưa báo được offline khi dừng (Odoo sẽ còn hiện "
+                            "Online tới lần kết nối sau)", failed)
+
     async def stop(self) -> None:
         hub, self.hub = self.hub, None
         self._target = None                   # start() sau stop() của AcmUplink phải dựng lại hub
+        presented = set(self._presented)
         self._presented.clear()
         self._changes.clear()
         self._due = False
         if hub is not None:
+            self._offline_all(hub, presented)
             # Ghi nhận TRƯỚC khi await: nếu task bị huỷ giữa chừng thì hub còn kẹt vẫn được nhớ.
             self._lingering = hub
             stopped = await asyncio.to_thread(hub.stop)     # chặn tới vài giây: không trên vòng asyncio

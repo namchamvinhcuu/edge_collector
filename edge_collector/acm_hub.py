@@ -47,6 +47,7 @@ STABLE_S = 30.0               # kết nối sống >= chừng này thì bộ đ�
 SHUTDOWN_FLUSH_S = 2.0        # chờ PUBACK của `_state offline` khi dừng êm
 DOWN_MAX_BYTES = 65536        # `_down` lớn hơn: bỏ (chưa có bước nào xử lý, chặn tin to bất thường)
 WS_WRITE_STALL_S = 30.0       # ghi một khung WebSocket không tiến triển byte nào chừng này: coi như mất kết nối
+STOP_WRITE_GRACE_S = 1.0      # sau stop(): ghi WebSocket đang dở/đã xếp hàng được chờ chừng này rồi mới huỷ
 WS_WRITE_WAIT_S = 0.5         # một lần chờ socket ghi được (cũng là độ trễ tối đa của cờ dừng khi đang ghi)
 _EARLY_ACKS_MAX = 256
 
@@ -142,6 +143,7 @@ class AcmHub:
         self._conn_ok = False
         self._epoch = 0                # +1 mỗi lần CONNACK ok: bước xả dùng để chạy lại đồng hồ ack
         self._closing = False          # đang dừng êm: vòng ghi WebSocket không bị cờ dừng huỷ nữa
+        self._stop_at = 0.0            # mốc monotonic của stop() gần nhất (0 = cờ dừng bật không qua stop())
 
     # ------------------------------------------------------------------
     # vòng đời
@@ -172,6 +174,7 @@ class AcmHub:
         """Dừng êm (chặn tới `timeout` giây: gọi từ luồng phụ, không phải vòng asyncio). True = luồng đã
         kết thúc. False = còn kẹt (connect/TLS/WS handshake dùng timeout = keepalive 60 s của paho): người
         gọi KHÔNG được dựng ngay một kết nối mới cùng client id `edge-<code>` (broker sẽ cướp phiên)."""
+        self._stop_at = time.monotonic()      # TRƯỚC cờ: luồng mạng thấy cờ thì phải thấy mốc
         self._stop.set()
         thread = self._thread
         if thread is not None:
@@ -333,7 +336,11 @@ class AcmHub:
             progressed = time.monotonic()
             while sock._sendbuffer:
                 closing = self._closing        # dừng êm đang đẩy `offline`: vẫn phải ghi, nhưng chờ ngắn
-                if stop.is_set() and not closing:
+                if (stop.is_set() and not closing
+                        and time.monotonic() - self._stop_at > STOP_WRITE_GRACE_S):
+                    # Ân hạn ngắn sau stop(): các gói đã xếp hàng TRƯỚC khi dừng (`offline` của node, rồi
+                    # của edge) kịp ghi; luồng mạng chưa tới _graceful_close nên `_closing` chưa bật, và huỷ
+                    # ngay sẽ bỏ cả chúng (đo ở F5: trên wss mất cả `offline` của edge, chỉ còn will).
                     raise ConnectionAbortedError("hub stopping")
                 want_read = False
                 try:
